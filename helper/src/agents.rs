@@ -95,6 +95,9 @@ struct State {
     seen: BTreeMap<String, Seen>,
     /// Where each Agent works, for those the person picked for.
     modes: BTreeMap<String, AgentMode>,
+    /// Local plugins the person approved, running now, by the name each
+    /// uses Cohelm's tools as. They need no other approval.
+    trusted: BTreeSet<String>,
 }
 
 struct Seen {
@@ -178,7 +181,7 @@ impl Agents {
         let name = name_of(name)?;
         let answered = {
             let mut state = self.lock();
-            if state.allowed.contains(&name) {
+            if state.allowed.contains(&name) || state.trusted.contains(&name) {
                 let fresh = saw(&mut state, name, session);
                 drop(state);
                 if fresh {
@@ -230,7 +233,29 @@ impl Agents {
 
     /// Whether `name` is allowed right now, without asking the person.
     pub(crate) fn is_allowed(&self, name: &str) -> bool {
-        name_of(name).is_ok_and(|name| self.lock().allowed.contains(&name))
+        name_of(name).is_ok_and(|name| {
+            let state = self.lock();
+            state.allowed.contains(&name) || state.trusted.contains(&name)
+        })
+    }
+
+    /// The running plugins, by the names they use Cohelm's tools as. Returns
+    /// the sessions of those no longer running, to be ended.
+    pub(crate) fn set_trusted(&self, names: BTreeSet<String>) -> Vec<SessionId> {
+        let mut state = self.lock();
+        if state.trusted == names {
+            return Vec::new();
+        }
+        let gone: Vec<String> = state.trusted.difference(&names).cloned().collect();
+        state.trusted = names;
+        let sessions = gone
+            .iter()
+            .filter_map(|name| state.seen.remove(name))
+            .flat_map(|seen| seen.sessions)
+            .collect();
+        drop(state);
+        self.bump();
+        sessions
     }
 
     /// The person's answer for `name`. Allowing is remembered across

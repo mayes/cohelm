@@ -47,3 +47,11 @@ _Avoid_: attached tab, exposed tab
 **Take over**:
 What the person does to a **Shared tab** to work in it alone; **Agents** wait until they **hand it back**, as it then stands.
 _Avoid_: pause the agent, grab control
+
+**Plugin**:
+An MCP server on the person's own computer, in a folder they point Cohelm at, that adds tools for **Agents** and uses Cohelm's browser tools on the sites its manifest names. It does nothing until the person approves its manifest, and every step it takes goes through the **Pause** and into the **History** under its own name.
+_Avoid_: extension, add-on, skill
+
+**Connect slot**:
+A **Plugin**'s outbound link to a service the person uses: Cohelm connects out to the address they set, pairs with the token the service gave them, and runs the jobs that come back one at a time, as the **Plugin**.
+_Avoid_: tunnel, webhook, remote control

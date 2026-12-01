@@ -21,6 +21,7 @@ use crate::{
     background::AgentMode,
     bridge::Asker,
     config::HelperError,
+    plugins,
     server::Control,
     tabs::{self, TabAct},
     updates::Update,
@@ -43,6 +44,9 @@ const PAGE_TRIES: u32 = 30;
 /// A Pause's notification is named for the page it waits in, as the
 /// extension's worker names it.
 const PAUSE_NOTIFICATION: &str = "pause:";
+/// Once the toolbar button's mark has failed MAX_TRIES times, how many
+/// looks go by between tries.
+const MARK_SLOWER: u32 = 10;
 /// How many looks the Setup wizard waits for the extension to open in.
 const SETUP_TRIES: u32 = 60;
 
@@ -70,6 +74,8 @@ pub(crate) async fn run(
         marked: None,
         mark_tries: 0,
         reading_history: HashSet::new(),
+        plugin_problem: HashMap::new(),
+        pair_problem: HashMap::new(),
     };
     // The first time Cohelm runs, the Setup wizard opens on its own.
     let mut setup_due = open_setup && !control.settings.setup_shown();
@@ -82,6 +88,7 @@ pub(crate) async fn run(
     let mut windows_changed = control.background.watch();
     let mut history_changed = control.history.watch();
     let mut settings_changed = control.settings.watch();
+    let mut plugins_changed = control.plugins.watch();
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
         tokio::select! {
@@ -134,6 +141,12 @@ pub(crate) async fn run(
                 }
                 pages.push_all().await;
             }
+            seen = plugins_changed.changed() => {
+                if seen.is_err() {
+                    return;
+                }
+                pages.push_all().await;
+            }
             seen = windows_changed.changed() => {
                 if seen.is_err() {
                     return;
@@ -170,6 +183,11 @@ struct Pages {
     marked: Option<(bool, Vec<String>)>,
     /// Cohelm pages showing the history, which get it with each push.
     reading_history: HashSet<String>,
+    /// Why the plugin folder a page last added couldn't be added, by page.
+    plugin_problem: HashMap<String, String>,
+    /// Why a page's pairing of a connect slot didn't take: the plugin and
+    /// the reason.
+    pair_problem: HashMap<String, (String, String)>,
     /// How many times in a row the button couldn't show what's wanted. The
     /// Helper stops asking after MAX_TRIES, until something changes.
     mark_tries: u32,
@@ -352,6 +370,8 @@ impl Pages {
         self.attached.remove(target);
         self.reading_history.remove(target);
         self.failed.remove(target);
+        self.plugin_problem.remove(target);
+        self.pair_problem.remove(target);
         // Closing the prompt without answering declines, for now: the Agent
         // is refused until Cohelm restarts or the person allows it from the
         // Agents list.
@@ -402,18 +422,23 @@ impl Pages {
             self.control.update.borrow().is_some(),
             self.control.tabs.working_pages(),
         );
-        if self.marked.as_ref() == Some(&wanted) || self.mark_tries >= MAX_TRIES {
+        if self.marked.as_ref() == Some(&wanted) {
+            return;
+        }
+        // After a few tries a second apart, one every few seconds.
+        self.mark_tries += 1;
+        if self.mark_tries > MAX_TRIES && !self.mark_tries.is_multiple_of(MARK_SLOWER) {
             return;
         }
         let expression = format!(
-            "globalThis.cohelmMark?.({})",
+            "globalThis.cohelmMark?.({}) ?? false",
             json!({ "update": wanted.0, "working": wanted.1 })
         );
-        if self.in_worker(&expression).await {
+        // The worker can be stopped between events; any of Cohelm's open
+        // pages can set the button too.
+        if self.in_worker(&expression).await || self.in_any_cohelm_page(&expression).await {
             self.marked = Some(wanted);
             self.mark_tries = 0;
-        } else {
-            self.mark_tries += 1;
         }
     }
 
@@ -549,7 +574,7 @@ impl Pages {
         });
         let id = json!(format!("{PAUSE_NOTIFICATION}{target}"));
         let raised = format!("chrome.notifications.create({id}, {options}).then(() => true)");
-        if self.in_cohelm_page(target, &raised).await {
+        if self.in_cohelm_page(target, &raised, PAGE_TRIES).await {
             return;
         }
         tracing::warn!("couldn't raise a notification for a Pause; bringing it up");
@@ -574,6 +599,7 @@ impl Pages {
                 .in_cohelm_page(
                     &page,
                     &format!("chrome.notifications.clear({id}).then(() => true)"),
+                    1,
                 )
                 .await
             {
@@ -582,15 +608,28 @@ impl Pages {
         }
     }
 
+    /// Run `expression` in each of Cohelm's open pages that has loaded,
+    /// until one gives true.
+    async fn in_any_cohelm_page(&self, expression: &str) -> bool {
+        let pages: Vec<String> = self.attached.keys().cloned().collect();
+        for page in pages {
+            if self.in_cohelm_page(&page, expression, 1).await {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Run `expression` in the Cohelm page `target` once it has loaded,
-    /// trying for a few seconds; whether it gave true.
-    async fn in_cohelm_page(&self, target: &str, expression: &str) -> bool {
+    /// looking `tries` times a tenth of a second apart; whether it gave
+    /// true.
+    async fn in_cohelm_page(&self, target: &str, expression: &str, tries: u32) -> bool {
         let guarded = format!(
             "location.href.startsWith({prefix:?}) && document.readyState === 'complete' \
              ? ({expression}) : null",
             prefix = page_prefix(),
         );
-        for _ in 0..PAGE_TRIES {
+        for _ in 0..tries {
             let Some(session) = self.attached.get(target) else {
                 return false;
             };
@@ -688,6 +727,40 @@ impl Pages {
                 self.reading_history.insert(target.to_owned());
             }
             self.push(target).await;
+        } else if let Some(dir) = said["addPlugin"].as_str() {
+            match self.control.plugins.add(std::path::Path::new(dir.trim())) {
+                Ok(_) => self.plugin_problem.remove(target),
+                Err(problem) => self.plugin_problem.insert(target.to_owned(), problem),
+            };
+            self.push(target).await;
+        } else if let Some(name) = said["approvePlugin"]["name"].as_str() {
+            // What the page showed the person, so they approve what they saw.
+            self.control
+                .plugins
+                .approve(name, &said["approvePlugin"]["manifest"]);
+        } else if let (Some(name), Some(on)) = (
+            said["turnPlugin"]["name"].as_str(),
+            said["turnPlugin"]["on"].as_bool(),
+        ) {
+            self.control.plugins.turn(name, on);
+        } else if let Some(name) = said["pairPlugin"]["name"].as_str() {
+            let pairing = &said["pairPlugin"];
+            let paired = plugins::Connect::new(
+                pairing["url"].as_str().unwrap_or_default(),
+                pairing["token"].as_str().unwrap_or_default(),
+            )
+            .map(|connect| self.control.plugins.set_connect(name, Some(connect)));
+            match paired {
+                Ok(_) => self.pair_problem.remove(target),
+                Err(problem) => self
+                    .pair_problem
+                    .insert(target.to_owned(), (name.to_owned(), problem)),
+            };
+            self.push(target).await;
+        } else if let Some(name) = said["unpairPlugin"].as_str() {
+            self.control.plugins.set_connect(name, None);
+        } else if let Some(name) = said["removePlugin"].as_str() {
+            self.control.plugins.remove(name);
         } else if said["clearHistory"] == true {
             self.control.history.clear();
         } else if let Some(mode) = said["defaultMode"]
@@ -764,6 +837,12 @@ impl Pages {
             "defaultMode": self.control.settings.agent_mode().name(),
             "defaultPicked": self.control.settings.agent_mode_picked(),
             "connect": connection_details(&self.mcp_url),
+            "plugins": self.control.plugins.to_json(),
+            "pluginProblem": self.plugin_problem.get(target),
+            "pairProblem": self.pair_problem.get(target).map(|(plugin, problem)| json!({
+                "plugin": plugin,
+                "problem": problem,
+            })),
         });
         if self.reading_history.contains(target) {
             state["history"] = self.control.history.to_json();

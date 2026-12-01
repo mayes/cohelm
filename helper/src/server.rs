@@ -30,9 +30,11 @@ use crate::{
     background::{AgentMode, Background},
     bridge, browser,
     config::{HelperConfig, HelperError},
+    connect,
     history::{History, Outcome, Place},
     pages,
     pauses::{self, Answer, Need, Page, Pauses, Step, Verdict},
+    plugins::{self, Connect, Plugins},
     settings::Settings,
     tabs::{self, TabAct, TabState, Tabs},
     updates::{self, Update},
@@ -103,6 +105,50 @@ impl Seen {
 }
 
 /// The pageId a tool call names, if any.
+/// Whether `name` looks like a plugin's, even with look-alike letters,
+/// spaces or invisible characters in it: such names are kept for plugins.
+fn looks_like_a_plugin(name: &str) -> bool {
+    let plain: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    plain.starts_with("plugin")
+}
+
+/// Take out of a result every page that isn't on the plugin's sites: a
+/// page list's lines, and its structured pages.
+fn only_its_pages(manifest: &plugins::Manifest, result: &mut CallToolResult) {
+    let listed_elsewhere = |line: &str| {
+        let line = line.trim_start();
+        let Some((id, rest)) = line.split_once(": ") else {
+            return false;
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let url = rest.split_whitespace().next().unwrap_or_default();
+        !manifest.covers_page(url)
+    };
+    for block in &mut result.content {
+        if let Some(text) = block.as_text() {
+            let kept: Vec<&str> = text
+                .text
+                .lines()
+                .filter(|line| !listed_elsewhere(line))
+                .collect();
+            *block = ContentBlock::text(kept.join("\n"));
+        }
+    }
+    if let Some(Value::Array(pages)) = result
+        .structured_content
+        .as_mut()
+        .and_then(|s| s.get_mut("pages"))
+    {
+        pages.retain(|p| p["url"].as_str().is_some_and(|u| manifest.covers_page(u)));
+    }
+}
+
 fn page_id_of(request: &CallToolRequestParams) -> Option<Value> {
     request
         .arguments
@@ -137,6 +183,23 @@ struct Helper {
     /// One new page opens at a time, so each opens where its Agent works.
     opening: Arc<tokio::sync::Mutex<()>>,
     history: Arc<History>,
+    /// The person's local plugins: their tools, and who they are when they
+    /// use Cohelm's.
+    plugins: Arc<Plugins>,
+}
+
+/// The plugin a request comes from, by the secret Cohelm gave it to call
+/// with, as the name it uses Cohelm's tools as.
+fn plugin_calling(plugins: &Plugins, context: &RequestContext<RoleServer>) -> Option<String> {
+    let token = context
+        .extensions
+        .get::<axum::http::request::Parts>()?
+        .headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    plugins.agent_with_token(token.trim())
 }
 
 impl ServerHandler for Helper {
@@ -148,12 +211,19 @@ impl ServerHandler for Helper {
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        self.backend
+        let mut tools = self
+            .backend
             .list_tools(request)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        // The person's plugins' tools come last, for Agents; a plugin works
+        // with Cohelm's own.
+        if tools.next_cursor.is_none() && plugin_calling(&self.plugins, &context).is_none() {
+            tools.tools.extend(self.plugins.tools());
+        }
+        Ok(tools)
     }
 
     async fn call_tool(
@@ -161,8 +231,20 @@ impl ServerHandler for Helper {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // A plugin the person approved is who its secret says; no one else
+        // may use a plugin's name.
+        let plugin = plugin_calling(&self.plugins, &context);
+        let name = match &plugin {
+            Some(plugin) => plugin.clone(),
+            None => context.client_info().map(|c| c.name).unwrap_or_default(),
+        };
+        if plugin.is_none() && looks_like_a_plugin(&name) {
+            return Ok(refusal(
+                "Names that start with \"plugin\" are for Cohelm's local plugins. Connect \
+                 under your own name.",
+            ));
+        }
         // Nothing reaches a tab until the person has allowed this Agent.
-        let name = context.client_info().map(|c| c.name).unwrap_or_default();
         let session: Option<SessionId> = context
             .extensions
             .get::<axum::http::request::Parts>()
@@ -178,9 +260,35 @@ impl ServerHandler for Helper {
         }
         // From here on, the name as the person sees it.
         let name = crate::agents::name_of(&name).unwrap_or(name);
+        if let Some((from, tool)) = plugins::split_tool(&request.name)
+            && self.plugins.has_tool(from, tool)
+        {
+            if plugin.is_some() {
+                return Ok(refusal(
+                    "A plugin works with Cohelm's own tools, not other plugins'.",
+                ));
+            }
+            return Ok(self
+                .run_plugin_tool(&request, &name, from, tool, &context)
+                .await);
+        }
         let listing = request.name == "list_pages";
         self.background.doing(&name, &request.name);
         let mut response = self.run_tool(request, &name, &context).await?;
+        // A plugin, and the service its connect slot answers, see only the
+        // pages on its own sites.
+        if plugin.is_some()
+            && let CallToolResponse::Complete(result) = &mut response
+        {
+            match self.plugins.manifest_of_agent(&name) {
+                Some(manifest) => only_its_pages(&manifest, result),
+                None => {
+                    *result =
+                        CallToolResult::error(vec![ContentBlock::text("That plugin isn't on now.")])
+                }
+            }
+            return Ok(response);
+        }
         // Tell the Agent what the person did about tabs since its last call.
         if let CallToolResponse::Complete(result) = &mut response {
             if listing {
@@ -207,6 +315,94 @@ impl ServerHandler for Helper {
 }
 
 impl Helper {
+    /// Run a tool of one of the person's plugins for an allowed Agent, and
+    /// keep it in the history. Each step the plugin takes in the browser
+    /// goes through Cohelm on its own, with its Pauses.
+    async fn run_plugin_tool(
+        &self,
+        request: &CallToolRequestParams,
+        name: &str,
+        plugin: &str,
+        tool: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        self.background.doing(name, &request.name);
+        let ran = tokio::select! {
+            ran = self.plugins.call(plugin, tool, request.arguments.clone()) => ran,
+            () = context.ct.cancelled() => {
+                Some(Err("The call was cancelled.".to_owned()))
+            }
+        };
+        let (response, outcome) = match ran {
+            Some(Ok(result)) => {
+                let outcome = if result.is_error == Some(true) {
+                    Outcome::Failed
+                } else {
+                    Outcome::Done
+                };
+                (result.into(), outcome)
+            }
+            Some(Err(e)) => (
+                refusal(format!("The plugin {plugin} couldn't run {tool}: {e}")),
+                Outcome::Failed,
+            ),
+            None => (
+                refusal(format!("The plugin {plugin} isn't running.")),
+                Outcome::Failed,
+            ),
+        };
+        self.history
+            .action(name, &request.name, None, Place::Tab, outcome);
+        response
+    }
+
+    /// Why a plugin's step can't run: plugins work only on the sites their
+    /// manifest names, on a page they name.
+    async fn off_its_sites(
+        &self,
+        manifest: &plugins::Manifest,
+        request: &CallToolRequestParams,
+    ) -> Option<String> {
+        let sites = manifest.sites.join(", ");
+        // A plugin works in pages, not on the person's files.
+        if let Some(arguments) = &request.arguments
+            && arguments
+                .keys()
+                .any(|k| k.to_ascii_lowercase().contains("path"))
+        {
+            return Some("A plugin's steps can't read or write files on this computer.".into());
+        }
+        let asked_for = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("url"))
+            .and_then(Value::as_str);
+        if let Some(url) = asked_for
+            && !manifest.covers_page(url)
+        {
+            return Some(format!("A plugin only goes to its own sites: {sites}."));
+        }
+        match request.name.as_ref() {
+            "list_pages" => None,
+            "new_page" if asked_for.is_some() => None,
+            "new_page" => Some("A plugin opens a page on one of its sites, with its url.".into()),
+            _ => {
+                let Some(page_id) = page_id_of(request).filter(|id| id.as_i64().is_some()) else {
+                    return Some(
+                        "A plugin names the page for each step, with the pageId list_pages gives."
+                            .into(),
+                    );
+                };
+                let page = self.site_page(Some(page_id)).await;
+                if page.url.as_deref().is_some_and(|u| manifest.covers_page(u)) {
+                    None
+                } else {
+                    Some(format!("That page isn't on this plugin's sites: {sites}."))
+                }
+            }
+        }
+    }
+
     /// Run a tool call from an allowed Agent, through a Pause if it's risky,
     /// and keep it in the history.
     async fn run_tool(
@@ -278,6 +474,15 @@ impl Helper {
         if let Some(reason) = refused(&request) {
             seen.own_page = true;
             return Ok(seen.blocked(refusal(reason)));
+        }
+        if name.starts_with(plugins::AGENT_PREFIX) {
+            // Only a plugin still on, as the person approved it, works.
+            let Some(manifest) = self.plugins.manifest_of_agent(name) else {
+                return Ok(seen.blocked(refusal("That plugin isn't on now.")));
+            };
+            if let Some(reason) = self.off_its_sites(&manifest, &request).await {
+                return Ok(seen.blocked(refusal(reason)));
+            }
         }
         // Where a new page would open, as the Agent works when it asks.
         let opens_in = (request.name == "new_page").then(|| {
@@ -521,6 +726,8 @@ pub(crate) struct Control {
     pub settings: Arc<Settings>,
     /// What Agents did and how the person answered each Pause.
     pub history: Arc<History>,
+    /// The person's local plugins.
+    pub plugins: Arc<Plugins>,
 }
 
 impl Control {
@@ -533,6 +740,25 @@ impl Control {
         // After the sessions close, so a step that reaches its Pause in
         // between is blocked too.
         self.pauses.block_agent(name);
+    }
+
+    /// Let the running plugins in, and end the sessions of those that
+    /// stopped, with any step they had waiting at a Pause.
+    async fn plugins_changed(&self) {
+        let running = self.plugins.running_agents();
+        let gone: Vec<String> = self
+            .agents
+            .snapshot()
+            .connected
+            .into_iter()
+            .filter(|n| n.starts_with(plugins::AGENT_PREFIX) && !running.contains(n))
+            .collect();
+        for session in self.agents.set_trusted(running) {
+            let _ = self.sessions.close_session(&session).await;
+        }
+        for name in gone {
+            self.pauses.block_agent(&name);
+        }
     }
 
     /// Keep the connected list to sessions that are still open.
@@ -589,6 +815,45 @@ impl RunningHelper {
     /// keeps it on this computer.
     pub fn history(&self) -> &History {
         &self.control.history
+    }
+
+    /// The person adds a local plugin's folder, as on the Plugins page.
+    pub fn add_plugin(&self, dir: &std::path::Path) -> Result<String, String> {
+        self.control.plugins.add(dir)
+    }
+
+    /// The person approves a plugin as the Plugins page shows it now.
+    pub fn approve_plugin(&self, name: &str) -> bool {
+        let shown = self.control.plugins.to_json();
+        let manifest = shown
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"] == name)
+            .cloned()
+            .unwrap_or_default();
+        self.control.plugins.approve(name, &manifest)
+    }
+
+    /// The person turns a plugin off or on.
+    pub fn turn_plugin(&self, name: &str, on: bool) {
+        self.control.plugins.turn(name, on);
+    }
+
+    /// The person pairs a plugin's connect slot with the address it
+    /// connects out to and the service's token, as on the Plugins page.
+    pub fn pair_plugin(&self, name: &str, url: &str, token: &str) -> Result<(), String> {
+        let connect = Connect::new(url, token)?;
+        if self.control.plugins.set_connect(name, Some(connect)) {
+            Ok(())
+        } else {
+            Err(format!("there's no plugin called {name}"))
+        }
+    }
+
+    /// The plugins as the Plugins page shows them.
+    pub fn plugins(&self) -> Value {
+        self.control.plugins.to_json()
     }
 
     /// Where Agents work until the person picks for one: their default from
@@ -930,6 +1195,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
             config.agent_mode,
         )),
         history: Arc::new(History::load(config.history_file.clone())),
+        plugins: Arc::new(Plugins::load(config.plugins_file.clone())),
     };
     if let Some(check) = config.updates.clone() {
         tokio::spawn(updates::run(
@@ -950,6 +1216,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         settings: control.settings.clone(),
         opening: Arc::default(),
         history: control.history.clone(),
+        plugins: control.plugins.clone(),
     };
     tokio::spawn(close_background_windows(
         browser.clone(),
@@ -975,6 +1242,33 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
             cancel.child_token(),
         ));
     }
+    tokio::spawn(plugins::run(
+        control.plugins.clone(),
+        mcp_url.clone(),
+        cancel.child_token(),
+    ));
+    tokio::spawn(connect::run(
+        control.plugins.clone(),
+        mcp_url.clone(),
+        cancel.child_token(),
+    ));
+    tokio::spawn({
+        let control = control.clone();
+        let cancel = cancel.child_token();
+        let mut changed = control.plugins.watch();
+        async move {
+            loop {
+                control.plugins_changed().await;
+                if cancel
+                    .run_until_cancelled(changed.changed())
+                    .await
+                    .is_none_or(|r| r.is_err())
+                {
+                    return;
+                }
+            }
+        }
+    });
     let router = axum::Router::new()
         .nest_service("/mcp", service)
         .layer(axum::middleware::from_fn(only_this_computer));
@@ -1093,6 +1387,45 @@ async fn only_this_computer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plugins_use_names_like_theirs() {
+        for name in [
+            "plugin:sample",
+            "Plugin:sample",
+            "plugin\u{200b}:sample",
+            "plugin\u{ff1a}sample",
+            " p-l-u-g-i-n sample",
+        ] {
+            assert!(looks_like_a_plugin(name), "{name}");
+        }
+        for name in ["claude", "my plugin", "plug"] {
+            assert!(!looks_like_a_plugin(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_sees_only_the_pages_on_its_sites() {
+        let manifest = plugins::Manifest::parse(
+            r#"{"name":"mail","version":"1","command":["x"],"sites":["mail.example.com"]}"#,
+        )
+        .unwrap();
+        let mut result = CallToolResult::success(vec![ContentBlock::text(
+            "## Pages\n1: https://mail.example.com/inbox [selected]\n2: https://bank.example.org/reset?t=1\n3: about:blank",
+        )]);
+        result.structured_content = Some(serde_json::json!({ "pages": [
+            { "id": 1, "url": "https://mail.example.com/inbox", "selected": true },
+            { "id": 2, "url": "https://bank.example.org/reset?t=1" },
+        ]}));
+        only_its_pages(&manifest, &mut result);
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("mail.example.com/inbox"), "{text}");
+        assert!(!text.contains("bank"), "{text}");
+        assert!(!text.contains("about:blank"), "{text}");
+        assert!(text.contains("## Pages"), "{text}");
+        let pages = &result.structured_content.unwrap()["pages"];
+        assert_eq!(pages.as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn agents_cant_open_the_browsers_own_pages() {

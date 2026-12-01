@@ -38,6 +38,9 @@ pub struct HelperConfig {
     pub settings_file: Option<PathBuf>,
     /// Open the Setup wizard the first time Cohelm runs with this profile.
     pub open_setup: bool,
+    /// Where the local plugins the person added are kept, with their
+    /// answers. By default a file in the browser profile.
+    pub plugins_file: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +75,7 @@ impl HelperConfig {
             history_file: Some(browser.profile_dir.join("Cohelm History.jsonl")),
             settings_file: Some(browser.profile_dir.join("Cohelm Settings.json")),
             open_setup: true,
+            plugins_file: Some(browser.profile_dir.join("Cohelm Plugins.json")),
             browser,
             devtools: DevtoolsCommand::default(),
             approval_wait: Duration::from_secs(60),

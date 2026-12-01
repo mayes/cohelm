@@ -154,9 +154,9 @@ const send = connect((state) => {
   },
 });
 
-// Open the history and the Setup wizard in tabs of their own, not in the
-// toolbar popup.
-for (const id of ["history", "setup"]) {
+// Open the history, the Setup wizard and the Plugins page in tabs of their
+// own, not in the toolbar popup.
+for (const id of ["history", "setup", "plugins"]) {
   $(id).addEventListener("click", (event) => {
     event.preventDefault();
     chrome.tabs.create({ url: chrome.runtime.getURL(`${id}.html`) });

@@ -7,6 +7,11 @@
  * Call render(state) with each state the Helper sends; returns send(message).
  * `hello` adds to the first message, such as asking for the history.
  */
+import { mark } from "./mark.js";
+
+// The Helper asks a page to set the toolbar button when the worker can't.
+globalThis.cohelmMark = mark;
+
 export function connect(render, { onMissing, hello = {} } = {}) {
   globalThis.cohelmReceive = render;
   const send = (message) => {
