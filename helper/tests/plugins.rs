@@ -543,13 +543,20 @@ async fn a_paired_service_sends_jobs_through_the_connect_slot() {
 
     // Each job is in the history, as the plugin.
     let entries = helper.history().entries();
+    let slot = |e: &&serde_json::Value| e["agent"] == "plugin:sample via 127.0.0.1";
     assert!(
         entries
             .iter()
-            .any(|e| e["agent"] == "plugin:sample via 127.0.0.1"
-                && e["tool"] == "click"
-                && e["answer"] == "allowed"),
-        "{entries:?}"
+            .filter(slot)
+            .any(|e| e["kind"] == "pause" && e["answer"] == "allowed"),
+        "the Pause, under the slot's name: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .filter(slot)
+            .any(|e| e["tool"] == "click" && e["outcome"] == "done"),
+        "the click it allowed: {entries:?}"
     );
 
     // With the plugin off, nothing stays connected.
