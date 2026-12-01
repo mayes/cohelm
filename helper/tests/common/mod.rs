@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cohelm_helper::{BrowserCommand, DevtoolsCommand, HelperConfig};
+use cohelm_helper::{BrowserCommand, DevtoolsCommand, HelperConfig, TabPolicy};
 use rmcp::{
     ServiceExt,
     model::{
@@ -86,6 +86,9 @@ pub fn helper_config(chrome: PathBuf, profile: &Path, first_page: &str) -> Helpe
     if let Some(script) = std::env::var_os("COHELM_TEST_DEVTOOLS_MCP") {
         config.devtools = DevtoolsCommand::node_script(script);
     }
+    // These tests are about other things, so Agents may use every tab. The
+    // tab tests set the person's choice themselves.
+    config.tabs = TabPolicy::All;
     config
 }
 

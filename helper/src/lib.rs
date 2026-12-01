@@ -11,6 +11,7 @@ mod layout;
 mod pages;
 mod pauses;
 mod server;
+mod tabs;
 mod updates;
 
 /// Cohelm's built-in extension, fixed by the key in `extension/manifest.json`.
@@ -26,4 +27,5 @@ pub use pauses::{
     Answer, Kind, Need, PAUSE_WAIT, Page, Pauses, Step, Verdict, Waiting, classify, need,
 };
 pub use server::{BrowserProbe, RunningHelper, SERVER_NAME, cohelm_at, start};
+pub use tabs::{TabAct, TabPolicy, TabState};
 pub use updates::{Update, UpdateCheck, newest};

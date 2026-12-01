@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -33,7 +34,11 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::{browser::LaunchedBrowser, config::HelperError};
+use crate::{
+    browser::LaunchedBrowser,
+    config::HelperError,
+    tabs::{TabAct, Tabs},
+};
 
 /// The Helper's own DevTools commands use ids from here to [`MAX_ID`], and the
 /// ids it gives the client's commands stay below it, so their replies are told
@@ -139,6 +144,16 @@ impl Asker {
             .ok_or_else(|| HelperError::BrowserUnreachable("attached without a session".into()))
     }
 
+    /// Do what the person asked about a tab: let Chrome DevTools MCP go of
+    /// it, or attach it again, to match (ADR 0009).
+    pub async fn act_on_tab(&self, act: TabAct, tab: &str) -> Result<(), HelperError> {
+        let (done, finished) = oneshot::channel();
+        self.events
+            .send(Event::Tab(act, tab.to_owned(), done))
+            .map_err(|_| HelperError::BrowserClosed)?;
+        finished.await.map_err(|_| HelperError::BrowserClosed)
+    }
+
     /// The browser's target events, and every event from the Helper's own
     /// sessions. One who falls behind misses some.
     pub fn watch(&self) -> broadcast::Receiver<Value> {
@@ -183,6 +198,8 @@ enum Event {
         Value,
         oneshot::Sender<Result<Value, String>>,
     ),
+    /// The person acted on a tab.
+    Tab(TabAct, String, oneshot::Sender<()>),
 }
 
 /// Where one of the Helper's own commands goes.
@@ -200,7 +217,10 @@ struct Gate {
     next_client: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-pub(crate) async fn start(browser: LaunchedBrowser) -> Result<Bridge, HelperError> {
+pub(crate) async fn start(
+    browser: LaunchedBrowser,
+    tabs: Arc<Tabs>,
+) -> Result<Bridge, HelperError> {
     let LaunchedBrowser {
         mut child,
         to_browser,
@@ -221,7 +241,7 @@ pub(crate) async fn start(browser: LaunchedBrowser) -> Result<Bridge, HelperErro
 
     let (close, close_requested) = oneshot::channel::<()>();
     let (exited_tx, exited) = oneshot::channel();
-    tokio::spawn(Relay::new(to_pipe, watchers.clone()).run(inbox));
+    tokio::spawn(Relay::new(to_pipe, watchers.clone(), tabs).run(inbox));
     tokio::spawn({
         let events = events.clone();
         async move {
@@ -319,6 +339,8 @@ struct Client {
     /// The top-level ones, with their targets, which the relay lets go of
     /// when the client goes.
     roots: HashMap<String, String>,
+    /// The tab each session is in.
+    tab_of: HashMap<String, String>,
 }
 
 struct Relay {
@@ -340,10 +362,20 @@ struct Relay {
     /// them.
     own_sessions: HashSet<String>,
     watchers: broadcast::Sender<Value>,
+    /// Which tabs Agents may work in.
+    tabs: Arc<Tabs>,
+    /// Each target's type, as the browser announced it to the client.
+    kinds: HashMap<String, String>,
+    /// The client's requests for a new tab still waiting on the browser.
+    creating: HashSet<u64>,
 }
 
 impl Relay {
-    fn new(to_pipe: mpsc::Sender<String>, watchers: broadcast::Sender<Value>) -> Self {
+    fn new(
+        to_pipe: mpsc::Sender<String>,
+        watchers: broadcast::Sender<Value>,
+        tabs: Arc<Tabs>,
+    ) -> Self {
         Self {
             to_pipe,
             client: None,
@@ -355,6 +387,9 @@ impl Relay {
             held: Vec::new(),
             own_sessions: HashSet::new(),
             watchers,
+            tabs,
+            kinds: HashMap::new(),
+            creating: HashSet::new(),
         }
     }
 
@@ -373,6 +408,7 @@ impl Relay {
                         tx,
                         sessions: HashSet::new(),
                         roots: HashMap::new(),
+                        tab_of: HashMap::new(),
                     });
                 }
                 Event::Disconnected(id) => {
@@ -399,6 +435,10 @@ impl Relay {
                     };
                     self.asked.insert(id, answer);
                 }
+                Event::Tab(act, tab, done) => {
+                    self.act_on_tab(act, &tab).await;
+                    let _ = done.send(());
+                }
                 Event::BrowserGone => break,
             }
         }
@@ -412,14 +452,88 @@ impl Relay {
         let Ok(mut message) = serde_json::from_str::<Value>(&text) else {
             return;
         };
+        if let Some(reason) = self.refused(&message) {
+            if let Some(id) = message.get("id") {
+                let mut reply = json!({ "id": id, "error": { "code": -32000, "message": reason } });
+                if let Some(session) = message.get("sessionId") {
+                    reply["sessionId"] = session.clone();
+                }
+                self.send_to_client(reply.to_string()).await;
+            }
+            return;
+        }
+        let new_tab = message["method"] == "Target.createTarget"
+            && message.get("sessionId").is_none()
+            && message["params"]["url"]
+                .as_str()
+                .is_none_or(|url| url == "about:blank");
         if let Some(own) = message.get_mut("id") {
             let relay_id = self.next_relay_id();
             self.pending.insert(
                 relay_id,
                 (client_id, std::mem::replace(own, relay_id.into())),
             );
+            if new_tab {
+                // The tab the Agent asked for is its own to work in.
+                self.creating.insert(relay_id);
+                self.tabs.agent_opening();
+            }
         }
         let _ = self.to_pipe.send(message.to_string()).await;
+    }
+
+    /// Why the client's command may not reach the browser: it's for a tab
+    /// the person hasn't shared, or has taken over.
+    fn refused(&self, message: &Value) -> Option<&'static str> {
+        let in_tab = message
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .and_then(|s| self.client.as_ref()?.tab_of.get(s));
+        if in_tab.is_some_and(|tab| !self.tabs.allowed(tab)) {
+            return Some(
+                "The person took over this tab or stopped sharing it, so this step didn't run.",
+            );
+        }
+        let targeted = matches!(
+            message["method"].as_str(),
+            Some("Target.attachToTarget" | "Target.activateTarget" | "Target.closeTarget")
+        );
+        let target = message["params"]["targetId"].as_str()?;
+        let allowed = match self.kinds.get(target).map(String::as_str) {
+            Some("tab") => self.tabs.allowed(target),
+            Some("page") => self
+                .tabs
+                .tab_of(target)
+                .is_some_and(|tab| self.tabs.allowed(&tab)),
+            _ => true,
+        };
+        (targeted && !allowed).then_some("The person hasn't shared this tab with Agents.")
+    }
+
+    /// Let go of a tab, or attach the client to it again, after the person
+    /// acted on it.
+    async fn act_on_tab(&mut self, act: TabAct, tab: &str) {
+        let (before, after) = self.tabs.apply(act, tab);
+        let root = self.client.as_ref().and_then(|c| {
+            c.roots
+                .iter()
+                .find(|(_, t)| *t == tab)
+                .map(|(s, _)| s.clone())
+        });
+        match root {
+            Some(root) if before && !after => self.let_go(&root).await,
+            None if !before && after && self.client.is_some() => {
+                // Its news comes to the client like any tab's, as it now
+                // stands.
+                self.send_own(
+                    "Target.attachToTarget",
+                    json!({ "targetId": tab, "flatten": true }),
+                    None,
+                )
+                .await;
+            }
+            _ => {}
+        }
     }
 
     async fn on_browser_message(&mut self, text: String) {
@@ -487,6 +601,9 @@ impl Relay {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             // A reply: back to the client that asked, under its own id, and
             // to no one else.
+            if self.creating.remove(&id) && message.get("error").is_some() {
+                self.tabs.agent_open_failed();
+            }
             let Some((asker, own)) = self.pending.remove(&id) else {
                 return;
             };
@@ -535,8 +652,32 @@ impl Relay {
                 self.let_go(&attached).await;
                 return;
             }
+            // A tab the person keeps to themselves: let go before the client
+            // hears of it, so no Agent can read or act in it.
+            (Some("Target.attachedToTarget"), Some(attached))
+                if parent.is_none()
+                    && info.is_some_and(|i| i["type"] == "tab" && !self.tabs.admit(i)) =>
+            {
+                let attached = attached.clone();
+                self.let_go(&attached).await;
+                return;
+            }
             (Some(m), _) if parent.is_none() && m.starts_with("Target.target") => {
                 let _ = self.watchers.send(message.clone());
+                if let Some(info) = info
+                    && let (Some(target), Some(kind)) =
+                        (info["targetId"].as_str(), info["type"].as_str())
+                {
+                    self.kinds.insert(target.to_owned(), kind.to_owned());
+                    self.tabs.seen(info);
+                }
+                if m == "Target.targetDestroyed"
+                    && let Some(target) =
+                        message.pointer("/params/targetId").and_then(Value::as_str)
+                {
+                    self.kinds.remove(target);
+                    self.tabs.gone(target);
+                }
                 if m == "Target.targetInfoChanged" && cohelm_page {
                     // A tab that became one of Cohelm's pages.
                     let target = info.and_then(|i| i["targetId"].as_str());
@@ -560,11 +701,28 @@ impl Relay {
                 if !ours {
                     return;
                 }
+                let target = info
+                    .and_then(|i| i["targetId"].as_str())
+                    .unwrap_or_default();
+                let tab = match &parent {
+                    None => info
+                        .is_some_and(|i| i["type"] == "tab")
+                        .then(|| target.to_owned()),
+                    Some(p) => client.tab_of.get(p).cloned(),
+                };
                 if parent.is_none() {
-                    let target = info
-                        .and_then(|i| i["targetId"].as_str())
-                        .unwrap_or_default();
                     client.roots.insert(session.clone(), target.to_owned());
+                    if let Some(tab) = &tab {
+                        self.tabs.attached(tab);
+                    }
+                } else if let (Some(tab), Some(p)) = (&tab, &parent)
+                    && client.roots.contains_key(p)
+                    && info.is_some_and(|i| i["type"] == "page" && i.get("subtype").is_none())
+                {
+                    self.tabs.learn_page(target, tab);
+                }
+                if let Some(tab) = tab {
+                    client.tab_of.insert(session.clone(), tab);
                 }
                 client.sessions.insert(session);
             }
@@ -578,7 +736,10 @@ impl Relay {
             }
             (Some("Target.detachedFromTarget"), Some(session), Some(client)) => {
                 client.sessions.remove(&session);
-                client.roots.remove(&session);
+                client.tab_of.remove(&session);
+                if let Some(tab) = client.roots.remove(&session) {
+                    self.tabs.detached(&tab);
+                }
                 if parent
                     .as_ref()
                     .is_some_and(|p| !client.sessions.contains(p))
@@ -628,7 +789,8 @@ impl Relay {
             None,
         )
         .await;
-        for session in client.roots.keys() {
+        for (session, tab) in &client.roots {
+            self.tabs.detached(tab);
             self.let_go(session).await;
         }
     }
@@ -755,7 +917,11 @@ mod tests {
     #[test]
     fn ids_stay_within_what_chromium_reads() {
         let (to_pipe, _outbox) = mpsc::channel(1);
-        let mut relay = Relay::new(to_pipe, broadcast::channel(1).0);
+        let mut relay = Relay::new(
+            to_pipe,
+            broadcast::channel(1).0,
+            Arc::new(Tabs::new(crate::tabs::TabPolicy::All)),
+        );
         assert_eq!(relay.next_relay_id(), 1);
         assert_eq!(relay.next_own_id(), OWN_IDS);
         relay.next_id = OWN_IDS - 1;
@@ -774,7 +940,14 @@ mod tests {
         let watchers = broadcast::channel(16).0;
         let mut watch = watchers.subscribe();
         let (events, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(Relay::new(to_pipe, watchers).run(inbox));
+        tokio::spawn(
+            Relay::new(
+                to_pipe,
+                watchers,
+                Arc::new(Tabs::new(crate::tabs::TabPolicy::All)),
+            )
+            .run(inbox),
+        );
         let (client, mut heard) = mpsc::channel(16);
         events.send(Event::Connected(1, client)).unwrap();
         let from_browser = |m: Value| events.send(Event::FromBrowser(m.to_string())).unwrap();
@@ -868,6 +1041,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_client_works_only_in_tabs_the_person_shares() {
+        let (to_pipe, mut pipe) = mpsc::channel(64);
+        let tabs = Arc::new(Tabs::new(crate::tabs::TabPolicy::Chosen));
+        let (events, inbox) = mpsc::unbounded_channel();
+        tokio::spawn(Relay::new(to_pipe, broadcast::channel(16).0, tabs.clone()).run(inbox));
+        let (client, mut heard) = mpsc::channel(64);
+        events.send(Event::Connected(1, client)).unwrap();
+        let from_browser = |m: Value| events.send(Event::FromBrowser(m.to_string())).unwrap();
+        let from_client = |m: Value| events.send(Event::FromClient(1, m.to_string())).unwrap();
+        let act = |act: TabAct, tab: &str| {
+            let (done, finished) = oneshot::channel();
+            events.send(Event::Tab(act, tab.into(), done)).unwrap();
+            finished
+        };
+        let next = |rx: &mut mpsc::Receiver<String>| {
+            let text = rx.try_recv().expect("a message");
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+        let tab_attached = |session: &str, tab: &str, url: &str| {
+            json!({ "method": "Target.attachedToTarget", "params": {
+                "sessionId": session, "waitingForDebugger": true,
+                "targetInfo": { "targetId": tab, "type": "tab", "url": url, "title": "Bank" } } })
+        };
+
+        // A tab the person hasn't shared is let go before the client hears.
+        from_browser(json!({ "method": "Target.targetCreated", "params": {
+            "targetInfo": { "targetId": "T1", "type": "tab", "url": "https://bank.example", "title": "Bank" } } }));
+        from_browser(tab_attached("s1", "T1", "https://bank.example"));
+        settle().await;
+        assert_eq!(next(&mut heard)["method"], "Target.targetCreated");
+        assert!(
+            heard.try_recv().is_err(),
+            "the client never hears of the attach"
+        );
+        assert_eq!(next(&mut pipe)["method"], "Runtime.runIfWaitingForDebugger");
+        assert_eq!(next(&mut pipe)["method"], "Target.detachFromTarget");
+        // Nor may it attach to that tab itself.
+        from_client(
+            json!({ "id": 8, "method": "Target.attachToTarget", "params": { "targetId": "T1" } }),
+        );
+        settle().await;
+        let refused = next(&mut heard);
+        assert_eq!(refused["id"], 8);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hasn't shared")
+        );
+        assert!(pipe.try_recv().is_err());
+
+        // Sharing it attaches the client.
+        act(TabAct::Share, "T1").await.unwrap();
+        let attach = next(&mut pipe);
+        assert_eq!(attach["method"], "Target.attachToTarget");
+        assert_eq!(attach["params"]["targetId"], "T1");
+        from_browser(tab_attached("s2", "T1", "https://bank.example"));
+        from_browser(
+            json!({ "sessionId": "s2", "method": "Target.attachedToTarget", "params": {
+            "sessionId": "p2", "waitingForDebugger": false,
+            "targetInfo": { "targetId": "P1", "type": "page", "url": "https://bank.example" } } }),
+        );
+        settle().await;
+        assert_eq!(next(&mut heard)["params"]["sessionId"], "s2");
+        assert_eq!(next(&mut heard)["params"]["sessionId"], "p2");
+        assert!(tabs.working_in("P1"));
+
+        // Taking it over lets go, and stops the client's steps there at once.
+        act(TabAct::TakeOver, "T1").await.unwrap();
+        assert_eq!(next(&mut pipe)["sessionId"], "s2");
+        let detach = next(&mut pipe);
+        assert_eq!(detach["method"], "Target.detachFromTarget");
+        assert_eq!(detach["params"]["sessionId"], "s2");
+        from_client(
+            json!({ "id": 9, "sessionId": "p2", "method": "Input.dispatchKeyEvent", "params": {} }),
+        );
+        settle().await;
+        let stopped = next(&mut heard);
+        assert_eq!(
+            (stopped["id"].clone(), stopped["sessionId"].clone()),
+            (json!(9), json!("p2"))
+        );
+        assert!(
+            stopped["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("took over")
+        );
+        assert!(
+            pipe.try_recv().is_err(),
+            "the step never reached the browser"
+        );
+        from_browser(
+            json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "s2" } }),
+        );
+        settle().await;
+        assert_eq!(next(&mut heard)["method"], "Target.detachedFromTarget");
+        assert!(!tabs.working_in("P1"), "the mark clears");
+
+        // Handing it back attaches the client again.
+        act(TabAct::HandBack, "T1").await.unwrap();
+        assert_eq!(next(&mut pipe)["params"]["targetId"], "T1");
+
+        // A tab the Agent asks for is its own.
+        from_client(
+            json!({ "id": 10, "method": "Target.createTarget", "params": { "url": "about:blank" } }),
+        );
+        settle().await;
+        assert_eq!(next(&mut pipe)["method"], "Target.createTarget");
+        from_browser(tab_attached("s3", "T3", "about:blank"));
+        settle().await;
+        assert_eq!(next(&mut heard)["params"]["sessionId"], "s3");
+        // The person's next blank tab isn't.
+        from_browser(tab_attached("s4", "T4", "about:blank"));
+        settle().await;
+        assert!(heard.try_recv().is_err());
+        assert_eq!(next(&mut pipe)["sessionId"], "s4");
+    }
+
     #[test]
     fn a_new_secret_each_time() {
         let a = new_secret().unwrap();
@@ -886,6 +1180,10 @@ mod pipe_tests {
 
     use super::*;
     use crate::browser::{BrowserCommand, launch};
+
+    fn all_tabs() -> Arc<Tabs> {
+        Arc::new(Tabs::new(crate::tabs::TabPolicy::All))
+    }
 
     fn echo_browser(dir: &std::path::Path) -> BrowserCommand {
         let program = dir.join("echo-browser");
@@ -916,7 +1214,7 @@ mod pipe_tests {
     async fn messages_pass_through_the_pipe_and_strangers_are_refused() {
         use futures::SinkExt;
         let dir = tempfile::tempdir().unwrap();
-        let bridge = start(launch(&echo_browser(dir.path())).unwrap())
+        let bridge = start(launch(&echo_browser(dir.path())).unwrap(), all_tabs())
             .await
             .unwrap();
 
@@ -965,7 +1263,7 @@ mod pipe_tests {
     async fn a_new_client_replaces_the_old_one() {
         use futures::{SinkExt, StreamExt};
         let dir = tempfile::tempdir().unwrap();
-        let bridge = start(launch(&echo_browser(dir.path())).unwrap())
+        let bridge = start(launch(&echo_browser(dir.path())).unwrap(), all_tabs())
             .await
             .unwrap();
         let command = r#"{"id":5,"method":"Browser.getVersion"}"#;
@@ -1011,7 +1309,7 @@ mod pipe_tests {
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let command = BrowserCommand::new(program, dir.path().join("profile"));
-        let mut bridge = start(launch(&command).unwrap()).await.unwrap();
+        let mut bridge = start(launch(&command).unwrap(), all_tabs()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), bridge.browser_exited())
             .await
             .expect("the bridge sees the browser exit");

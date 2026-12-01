@@ -35,3 +35,11 @@ _Avoid_: headless browser, hidden tab
 **Setup wizard**:
 The first-run steps where the person imports from Chrome, signs in to sites, picks on-screen or background as the default, connects their first **Agent** and learns about the **Pause**.
 _Avoid_: onboarding, first-run flow
+
+**Shared tab**:
+A tab an **Agent** may see and work in: one the person shared from Cohelm's toolbar button, one an **Agent** opened, or, when the person picks it, every tab they haven't kept back.
+_Avoid_: attached tab, exposed tab
+
+**Take over**:
+What the person does to a **Shared tab** to work in it alone; **Agents** wait until they **hand it back**, as it then stands.
+_Avoid_: pause the agent, grab control

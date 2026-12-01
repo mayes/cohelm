@@ -73,6 +73,14 @@ async fn main() -> anyhow::Result<()> {
         }),
         Err(_) => Some(UpdateCheck::github()),
     };
+    // Which tabs Agents may use until the person shares or keeps back one:
+    // only those they share ("chosen", the default), or all of them ("all").
+    // The setup wizard sets this for the person (ADR 0009).
+    if let Ok(tabs) = std::env::var("COHELM_TABS") {
+        config.tabs = tabs
+            .parse()
+            .map_err(|e| anyhow::anyhow!("COHELM_TABS: {e}"))?;
+    }
     if let Ok(script) = std::env::var("COHELM_DEVTOOLS_MCP") {
         config.devtools = DevtoolsCommand::node_script(script);
     } else if let Some(layout) = &installed {

@@ -168,6 +168,7 @@ fn cohelm(
         .arg(page)
         .env("COHELM_PROFILE_DIR", profile)
         .env("COHELM_HELPER_ADDR", addr.to_string())
+        .env("COHELM_TABS", "all")
         .env_remove("COHELM_BROWSER")
         .env_remove("COHELM_EXTENSION_DIR")
         .env_remove("COHELM_DEVTOOLS_MCP")

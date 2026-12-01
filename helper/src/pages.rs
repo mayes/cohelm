@@ -16,7 +16,14 @@ use std::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::{EXTENSION_ID, bridge::Asker, config::HelperError, server::Control, updates::Update};
+use crate::{
+    EXTENSION_ID,
+    bridge::Asker,
+    config::HelperError,
+    server::Control,
+    tabs::{self, TabAct},
+    updates::Update,
+};
 
 /// The page that asks the person about a new Agent.
 pub(crate) const PROMPT: &str = "allow.html";
@@ -49,12 +56,14 @@ pub(crate) async fn run(
         attached: HashMap::new(),
         prompts: HashMap::new(),
         failed: HashMap::new(),
-        badged: false,
+        worker: None,
+        marked: None,
     };
     let mut events = browser.watch();
     let mut changed = control.agents.watch();
     let mut update = control.update.subscribe();
     let mut paused = control.pauses.watch();
+    let mut tabs_changed = control.tabs.watch();
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
         tokio::select! {
@@ -76,7 +85,14 @@ pub(crate) async fn run(
                 if seen.is_err() {
                     return;
                 }
-                pages.badge().await;
+                pages.mark().await;
+                pages.push_all().await;
+            }
+            seen = tabs_changed.changed() => {
+                if seen.is_err() {
+                    return;
+                }
+                pages.mark().await;
                 pages.push_all().await;
             }
             event = events.recv() => match event {
@@ -100,8 +116,13 @@ struct Pages {
     prompts: HashMap<String, Prompt>,
     /// Targets the Helper couldn't attach to, with how many times it tried.
     failed: HashMap<String, u32>,
-    /// Whether Cohelm's toolbar button shows that an update is out.
-    badged: bool,
+    /// The Helper's own session with the extension's background worker,
+    /// which sets the toolbar button. Being attached keeps the worker
+    /// running.
+    worker: Option<String>,
+    /// What the toolbar button shows now: whether an update is out, and the
+    /// pages it marks as an Agent's.
+    marked: Option<(bool, Vec<String>)>,
 }
 
 /// What a prompt window asks the person.
@@ -157,7 +178,7 @@ impl Pages {
                     self.failed.remove(target);
                     self.found(target).await;
                 } else if method == "Target.targetCreated" && background(info) {
-                    self.badge().await;
+                    self.mark().await;
                 }
             }
             "Target.targetDestroyed" => {
@@ -168,6 +189,10 @@ impl Pages {
             "Target.detachedFromTarget" => {
                 if let Some(session) = event["params"]["sessionId"].as_str() {
                     self.attached.retain(|_, s| s != session);
+                    if self.worker.as_deref() == Some(session) {
+                        self.worker = None;
+                        self.marked = None;
+                    }
                 }
             }
             "Runtime.bindingCalled" if event["params"]["name"] == BINDING => {
@@ -269,51 +294,62 @@ impl Pages {
         }
     }
 
-    /// Mark Cohelm's toolbar button while an update is out, so the person
-    /// sees it without opening the Agents list. The button is set from the
-    /// extension's background worker, when it's running.
-    async fn badge(&mut self) {
-        let out = self.control.update.borrow().is_some();
-        if out == self.badged {
+    /// Mark Cohelm's toolbar button: on every tab while an update is out,
+    /// and "AI" on each tab an Agent is working in, so the person sees both
+    /// without opening the Agents list. The extension's background worker
+    /// sets the button, when it's running.
+    async fn mark(&mut self) {
+        let wanted = (
+            self.control.update.borrow().is_some(),
+            self.control.tabs.working_pages(),
+        );
+        if self.marked.as_ref() == Some(&wanted) {
             return;
         }
-        let Ok(targets) = self.browser.ask("Target.getTargets", json!({})).await else {
+        let Some(worker) = self.worker().await else {
             return;
         };
-        let Some(worker) = targets["targetInfos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|t| background(t))
-            .and_then(|t| t["targetId"].as_str())
-        else {
-            return;
-        };
-        let Ok(session) = self.browser.attach(worker).await else {
-            return;
-        };
-        let text = if out { "1" } else { "" };
         let set = self
             .browser
             .ask_in(
-                &session,
+                &worker,
                 "Runtime.evaluate",
                 json!({
                     "expression": format!(
-                        "chrome.action.setBadgeText({{ text: {text:?} }}).then(() => true)"
+                        "globalThis.cohelmMark?.({})",
+                        json!({ "update": wanted.0, "working": wanted.1 })
                     ),
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
             )
             .await;
-        let _ = self
-            .browser
-            .ask("Target.detachFromTarget", json!({ "sessionId": session }))
-            .await;
         if set.is_ok_and(|r| r["result"]["value"] == true) {
-            self.badged = out;
+            self.marked = Some(wanted);
         }
+    }
+
+    /// The Helper's session with the extension's background worker, attached
+    /// if it isn't yet.
+    async fn worker(&mut self) -> Option<String> {
+        if let Some(session) = &self.worker {
+            return Some(session.clone());
+        }
+        let targets = self
+            .browser
+            .ask("Target.getTargets", json!({}))
+            .await
+            .ok()?;
+        let worker = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| background(t))
+            .and_then(|t| t["targetId"].as_str())?
+            .to_owned();
+        let session = self.browser.attach(&worker).await.ok()?;
+        self.worker = Some(session.clone());
+        Some(session)
     }
 
     async fn pauses_changed(&mut self) {
@@ -397,6 +433,12 @@ impl Pages {
             }
         } else if let Some(name) = said["disconnect"].as_str() {
             self.control.disconnect(name).await;
+        } else if let (Some(act), Some(page)) = (
+            said["tab"]["act"].as_str().and_then(TabAct::named),
+            said["tab"]["page"].as_str(),
+        ) && let Err(e) = tabs::act(&self.browser, &self.control.tabs, act, page).await
+        {
+            tracing::warn!("couldn't do that to the tab: {e}");
         }
     }
 
@@ -425,6 +467,7 @@ impl Pages {
             "update": update,
             "version": env!("CARGO_PKG_VERSION"),
             "agents": self.control.agents.snapshot().to_json(),
+            "tabs": self.control.tabs.to_json(),
             "connect": connection_details(&self.mcp_url),
         });
         let _ = self

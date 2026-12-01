@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use crate::{backend::DevtoolsCommand, browser::BrowserCommand, updates::UpdateCheck};
+use crate::{
+    backend::DevtoolsCommand, browser::BrowserCommand, tabs::TabPolicy, updates::UpdateCheck,
+};
 
 /// How the Helper is started.
 #[derive(Debug, Clone)]
@@ -21,6 +23,8 @@ pub struct HelperConfig {
     pub pause_wait: Duration,
     /// How the Helper looks for a newer Cohelm. None never looks.
     pub updates: Option<UpdateCheck>,
+    /// Which of the person's tabs Agents may work in.
+    pub tabs: TabPolicy,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +61,7 @@ impl HelperConfig {
             approval_wait: Duration::from_secs(60),
             pause_wait: crate::pauses::PAUSE_WAIT,
             updates: None,
+            tabs: TabPolicy::default(),
         }
     }
 

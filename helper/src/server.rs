@@ -27,6 +27,7 @@ use crate::{
     config::{HelperConfig, HelperError},
     pages,
     pauses::{self, Answer, Need, Page, Pauses, Step, Verdict},
+    tabs::{self, TabAct, TabState, Tabs},
     updates::{self, Update},
 };
 use tokio::sync::watch;
@@ -91,6 +92,7 @@ struct Helper {
     /// How long a Pause waits for the person, or None when nothing in
     /// Cohelm can ask them.
     pause_wait: Option<Duration>,
+    tabs: Arc<Tabs>,
 }
 
 impl ServerHandler for Helper {
@@ -123,9 +125,48 @@ impl ServerHandler for Helper {
             .and_then(|parts| parts.headers.get("mcp-session-id"))
             .and_then(|id| id.to_str().ok())
             .map(Into::into);
-        if let Err(refusal) = self.agents.admit(&name, session, self.approval_wait).await {
+        if let Err(refusal) = self
+            .agents
+            .admit(&name, session.clone(), self.approval_wait)
+            .await
+        {
             return Ok(CallToolResult::error(vec![ContentBlock::text(refusal.to_string())]).into());
         }
+        let listing = request.name == "list_pages";
+        let mut response = self.run_tool(request, &name, &context).await?;
+        // Tell the Agent what the person did about tabs since its last call.
+        if let CallToolResponse::Complete(result) = &mut response {
+            if listing {
+                let hidden = self.tabs.hidden();
+                if hidden > 0 {
+                    result.content.push(ContentBlock::text(format!(
+                        "Cohelm: {hidden} more of the person's tabs aren't shared with you. If you \
+                         need one, ask the person to share it from Cohelm's toolbar button."
+                    )));
+                }
+            }
+            if let Some(session) = &session
+                && self.agents.is_allowed(&name)
+            {
+                for note in self.tabs.notes_for(session) {
+                    result
+                        .content
+                        .push(ContentBlock::text(format!("Cohelm: {note}")));
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
+impl Helper {
+    /// Run a tool call from an allowed Agent, through a Pause if it's risky.
+    async fn run_tool(
+        &self,
+        request: CallToolRequestParams,
+        name: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
         if let Some(reason) = refused(&request) {
             return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
         }
@@ -138,11 +179,11 @@ impl ServerHandler for Helper {
             Verdict::Go => {}
             Verdict::Refuse(reason) => return Ok(refusal(reason)),
             Verdict::Pause(step) => {
-                let _telling = tell_waiting(&context, &step);
+                let _telling = tell_waiting(context, &step);
                 // An Agent that cancels the call, or is disconnected, takes
                 // its Pause away with it.
                 let answer = tokio::select! {
-                    answer = self.pauses.hold(&name, step.clone(), self.pause_wait) => answer,
+                    answer = self.pauses.hold(name, step.clone(), self.pause_wait) => answer,
                     () = context.ct.cancelled() => {
                         return Ok(refusal("The call was cancelled, so this step was blocked."));
                     }
@@ -173,7 +214,7 @@ impl ServerHandler for Helper {
                     return Ok(refusal(refused));
                 }
                 // Disconnected while the step waited: it doesn't run.
-                if !self.agents.is_allowed(&name) {
+                if !self.agents.is_allowed(name) {
                     return Ok(refusal(
                         "The person disconnected you, so this step was blocked.".to_owned(),
                     ));
@@ -185,9 +226,7 @@ impl ServerHandler for Helper {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))
     }
-}
 
-impl Helper {
     /// Read what the Pause needs of the page a step is for. A step that
     /// touches an element gets a fresh snapshot of that page, which Chrome
     /// DevTools MCP then uses to find the element, so the step acts on
@@ -273,7 +312,7 @@ fn refused(request: &CallToolRequestParams) -> Option<&'static str> {
 /// The address is read as Chromium reads it, which drops tabs and newlines
 /// anywhere and control characters and spaces at either end, and looks
 /// inside wrappers such as `view-source:`.
-fn browser_own_page(url: &str) -> bool {
+pub(crate) fn browser_own_page(url: &str) -> bool {
     let read: String = url
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -321,6 +360,7 @@ pub(crate) struct Control {
     /// A newer Cohelm, once the Helper has seen one.
     pub update: Arc<watch::Sender<Option<Update>>>,
     pub pauses: Arc<Pauses>,
+    pub tabs: Arc<Tabs>,
 }
 
 impl Control {
@@ -364,6 +404,23 @@ impl RunningHelper {
     /// prompt; tests answer here.
     pub fn pauses(&self) -> &Pauses {
         &self.control.pauses
+    }
+
+    /// Act on the tab a page is in, as the person does from Cohelm's
+    /// toolbar button. `page` is the page's DevTools target id.
+    pub async fn act_on_tab(&self, act: TabAct, page: &str) -> Result<(), String> {
+        tabs::act(&self.browser, &self.control.tabs, act, page).await
+    }
+
+    /// How the tab a page is in stands with Agents.
+    pub fn tab_state(&self, page: &str) -> TabState {
+        self.control.tabs.state_of_page(page)
+    }
+
+    /// Whether an Agent is working in the tab a page is in, so Cohelm marks
+    /// it.
+    pub fn agent_working_in(&self, page: &str) -> bool {
+        self.control.tabs.working_in(page)
     }
 
     /// A newer Cohelm, if the Helper has seen one.
@@ -426,6 +483,22 @@ impl BrowserProbe {
                 format!("{kind} {scheme}")
             })
             .collect())
+    }
+
+    /// The DevTools target id of the first page whose address contains
+    /// `part`. For tests.
+    pub async fn page_target(&self, part: &str) -> Result<Option<String>, HelperError> {
+        let targets = self
+            .browser
+            .ask("Target.getTargets", serde_json::json!({}))
+            .await?;
+        Ok(targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["type"] == "page" && t["url"].as_str().is_some_and(|u| u.contains(part)))
+            .and_then(|t| t["targetId"].as_str())
+            .map(str::to_owned))
     }
 
     /// Open one of Cohelm's own pages, such as `agents.html`, in a new
@@ -560,7 +633,8 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         Err(e) => return Err(e.into()),
     };
     let addr = listener.local_addr()?;
-    let mut bridge = bridge::start(browser::launch(&config.browser)?).await?;
+    let tabs = Arc::new(Tabs::new(config.tabs));
+    let mut bridge = bridge::start(browser::launch(&config.browser)?, tabs.clone()).await?;
     // Only this user can read the folder (it's created 0700). Chrome DevTools
     // MCP reads the file once on start, so it's removed as soon as the
     // browser answers.
@@ -595,6 +669,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         sessions: Arc::new(LocalSessionManager::default()),
         update: Arc::new(watch::Sender::new(None)),
         pauses: Arc::new(Pauses::default()),
+        tabs: tabs.clone(),
     };
     if let Some(check) = config.updates.clone() {
         tokio::spawn(updates::run(
@@ -610,6 +685,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         approval_wait: can_ask.then_some(config.approval_wait),
         pauses: control.pauses.clone(),
         pause_wait: can_ask.then_some(config.pause_wait),
+        tabs,
     };
     let service: StreamableHttpService<Helper, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(helper.clone()),
