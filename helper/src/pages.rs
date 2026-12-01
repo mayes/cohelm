@@ -37,6 +37,12 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How many times the Helper tries to reach a Cohelm page, about once a
 /// second, before it gives up on it.
 const MAX_TRIES: u32 = 10;
+/// How many times, a tenth of a second apart, the Helper waits for one of
+/// Cohelm's pages to load before running something in it.
+const PAGE_TRIES: u32 = 30;
+/// A Pause's notification is named for the page it waits in, as the
+/// extension's worker names it.
+const PAUSE_NOTIFICATION: &str = "pause:";
 /// How many looks the Setup wizard waits for the extension to open in.
 const SETUP_TRIES: u32 = 60;
 
@@ -520,21 +526,106 @@ impl Pages {
     }
 
     /// Raise a system notification for the Pause waiting in `target`;
-    /// clicking it brings the Pause up.
+    /// clicking it brings the Pause up. The extension's worker raises it;
+    /// it can be stopped between events, so the Pause page raises it itself
+    /// when the worker can't. If neither can, the Pause comes up on screen,
+    /// as any Pause does (ADR 0010).
     async fn notify(&mut self, target: &str, says: &str) {
-        let call = json!({ "page": target, "title": "Cohelm is waiting for you", "message": says });
-        if !self
+        let title = "Cohelm is waiting for you";
+        let call = json!({ "page": target, "title": title, "message": says });
+        if self
             .in_worker(&format!("globalThis.cohelmNotify?.({call})"))
             .await
         {
-            tracing::warn!("couldn't raise a notification for a Pause");
+            return;
         }
+        let options = json!({
+            "type": "basic",
+            "iconUrl": "icon.png",
+            "title": title,
+            "message": says,
+            "priority": 2,
+            "requireInteraction": true,
+        });
+        let id = json!(format!("{PAUSE_NOTIFICATION}{target}"));
+        let raised = format!("chrome.notifications.create({id}, {options}).then(() => true)");
+        if self.in_cohelm_page(target, &raised).await {
+            return;
+        }
+        tracing::warn!("couldn't raise a notification for a Pause; bringing it up");
+        self.bring_up(target).await;
     }
 
     /// Take away a Pause's notification, if it raised one.
     async fn unnotify(&mut self, target: &str) {
         let page = json!(target);
-        self.in_worker(&format!("globalThis.cohelmUnnotify?.({page})"))
+        if self
+            .in_worker(&format!("globalThis.cohelmUnnotify?.({page})"))
+            .await
+        {
+            return;
+        }
+        let id = json!(format!("{PAUSE_NOTIFICATION}{target}"));
+        // Any of Cohelm's pages can, the Pause's own while it's open.
+        let mut pages: Vec<String> = self.attached.keys().cloned().collect();
+        pages.sort_by_key(|p| p != target);
+        for page in pages {
+            if self
+                .in_cohelm_page(
+                    &page,
+                    &format!("chrome.notifications.clear({id}).then(() => true)"),
+                )
+                .await
+            {
+                return;
+            }
+        }
+    }
+
+    /// Run `expression` in the Cohelm page `target` once it has loaded,
+    /// trying for a few seconds; whether it gave true.
+    async fn in_cohelm_page(&self, target: &str, expression: &str) -> bool {
+        let guarded = format!(
+            "location.href.startsWith({prefix:?}) && document.readyState === 'complete' \
+             ? ({expression}) : null",
+            prefix = page_prefix(),
+        );
+        for _ in 0..PAGE_TRIES {
+            let Some(session) = self.attached.get(target) else {
+                return false;
+            };
+            let ran = self
+                .browser
+                .ask_in(
+                    session,
+                    "Runtime.evaluate",
+                    json!({ "expression": guarded, "awaitPromise": true, "returnByValue": true }),
+                )
+                .await;
+            match ran.map(|r| r["result"]["value"].clone()) {
+                Ok(Value::Null) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Ok(value) => return value == true,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Bring the window holding `target` up on screen.
+    async fn bring_up(&self, target: &str) {
+        let Ok(window) = self
+            .browser
+            .ask("Browser.getWindowForTarget", json!({ "targetId": target }))
+            .await
+        else {
+            return;
+        };
+        let _ = self
+            .browser
+            .ask(
+                "Browser.setWindowBounds",
+                json!({ "windowId": window["windowId"], "bounds": { "windowState": "normal" } }),
+            )
             .await;
     }
 
