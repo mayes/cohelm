@@ -45,6 +45,24 @@ async fn listing_until(agent: &Agent, what: &str, done: impl Fn(&str) -> bool) -
     panic!("list_pages never showed {what}:\n{shown}");
 }
 
+/// The pageId the Agent's page list gives the tab at `url`. Cohelm's notes
+/// to the Agent can name the tab too, so only a page line counts.
+async fn page_id_listed(agent: &Agent, url: &str) -> u64 {
+    let mut shown = String::new();
+    for _ in 0..50 {
+        shown = call(agent, "list_pages", json!({})).await;
+        let id = shown.lines().find_map(|l| {
+            let (id, rest) = l.trim_start().split_once(": ")?;
+            rest.contains(url).then(|| id.parse().ok()).flatten()
+        });
+        if let Some(id) = id {
+            return id;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("list_pages never gave {url} a pageId:\n{shown}");
+}
+
 /// Wait until `check` holds.
 async fn until(what: &str, check: impl Fn() -> bool) {
     for _ in 0..100 {
@@ -146,11 +164,7 @@ async fn agents_see_only_the_tabs_the_person_shares_until_they_take_over() {
 
     // The mark stays on as the Agent takes the tab to another page, though
     // Chrome clears a tab's own mark on each page it loads.
-    let page_id: u64 = shown
-        .lines()
-        .find(|l| l.contains("/sign-in"))
-        .and_then(|l| l.split(':').next()?.trim().parse().ok())
-        .expect("the shared tab has an id");
+    let page_id = page_id_listed(&agent, "/sign-in").await;
     call(
         &agent,
         "navigate_page",
