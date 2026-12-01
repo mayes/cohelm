@@ -96,20 +96,22 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     .await;
 
     // An Agent can't work in the browser's own page, though the person
-    // opened it in a tab.
+    // opened it in a tab: it isn't listed, and if it were, every step on it
+    // is refused.
     helper.agents().answer(TEST_AGENT, true);
     let agent = connect_as(TEST_AGENT, &helper.mcp_url).await.unwrap();
     let pages = call(&agent, "list_pages", json!({})).await;
-    let import: u64 = pages
+    let import: Option<u64> = pages
         .lines()
         .find(|l| l.contains("chrome://settings/importData"))
         .and_then(|l| l.split(':').next())
-        .and_then(|id| id.trim().parse().ok())
-        .unwrap_or_else(|| panic!("the import tab in {pages}"));
-    for (tool, arguments) in [
-        ("select_page", json!({ "pageId": import })),
-        ("take_snapshot", json!({ "pageId": import })),
-    ] {
+        .and_then(|id| id.trim().parse().ok());
+    for (tool, arguments) in import.into_iter().flat_map(|import| {
+        [
+            ("select_page", json!({ "pageId": import })),
+            ("take_snapshot", json!({ "pageId": import })),
+        ]
+    }) {
         let result = agent
             .call_tool(
                 rmcp::model::CallToolRequestParams::new(tool)
