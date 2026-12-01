@@ -19,6 +19,25 @@ use common::{
 use rmcp::model::CallToolRequestParams;
 
 /// The page target whose address contains `part`, once the browser has it.
+/// Wait until the person's sign-in page has loaded, so its cookie is set
+/// before an Agent opens a page that needs it.
+async fn signed_in(probe: &BrowserProbe) {
+    for _ in 0..100 {
+        let shown = probe
+            .run_in_page(
+                "/sign-in",
+                "document.body?.textContent.includes('Welcome back') ?? false",
+            )
+            .await
+            .unwrap();
+        if shown == Some(json!(true)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the person's sign-in page never loaded");
+}
+
 async fn page_of(probe: &BrowserProbe, part: &str) -> String {
     for _ in 0..100 {
         if let Some(page) = probe.page_target(part).await.unwrap() {
@@ -103,6 +122,7 @@ async fn an_agent_in_the_background_works_in_its_own_window_on_the_persons_sessi
     let helper = background_helper(profile.path(), &site).await;
     let probe = helper.probe();
     let persons = page_of(&probe, "/sign-in").await;
+    signed_in(&probe).await;
     let agent = connect_as(TEST_AGENT, &helper.mcp_url).await.unwrap();
 
     // The Agent's page opens in a window of its own, minimized, and is
