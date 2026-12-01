@@ -69,12 +69,15 @@ function showSites() {
 const send = connect(
   (state) => {
     $("status").hidden = true;
+    // Nothing is ticked until the person picks: the start-up setting isn't
+    // their choice.
     for (const radio of document.querySelectorAll("input[name=mode]")) {
-      radio.checked = radio.value === state.defaultMode;
+      radio.checked = state.defaultPicked && radio.value === state.defaultMode;
     }
     details = state.connect;
     for (const key of ["url", "claudeCode", "json"]) $(key).textContent = details[key];
-    const first = state.agents.allowed[0];
+    const { allowed, connected } = state.agents;
+    const first = connected.find((name) => allowed.includes(name));
     const status = $("agent-status");
     status.classList.toggle("ok", Boolean(first));
     status.textContent = first

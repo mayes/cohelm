@@ -18,6 +18,9 @@ pub(crate) struct Settings {
     /// Where Agents work when the person hasn't picked a default yet.
     fallback: AgentMode,
     changed: watch::Sender<()>,
+    /// Held while the file is written, so the newest settings are written
+    /// last.
+    saving: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -29,19 +32,31 @@ struct State {
 impl Settings {
     /// The settings kept in `file`, or in memory only with None.
     pub(crate) fn load(file: Option<PathBuf>, fallback: AgentMode) -> Self {
-        let saved = file
+        let text = file
             .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or_default();
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let saved = text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        // A file that's there but can't be read isn't a first run: the
+        // wizard has opened before.
+        let unreadable = text.is_some() && saved.is_none();
+        if unreadable && let Some(path) = &file {
+            tracing::warn!(
+                "couldn't read Cohelm's settings in {}; starting from the defaults",
+                path.display()
+            );
+        }
+        let saved = saved.unwrap_or_default();
         Self {
             file,
             state: Mutex::new(State {
                 agent_mode: saved["agentMode"].as_str().and_then(|m| m.parse().ok()),
-                setup_shown: saved["setupShown"] == true,
+                setup_shown: saved["setupShown"] == true || unreadable,
             }),
             fallback,
             changed: watch::channel(()).0,
+            saving: Mutex::new(()),
         }
     }
 
@@ -56,6 +71,11 @@ impl Settings {
     /// Where an Agent works until the person picks for it.
     pub(crate) fn agent_mode(&self) -> AgentMode {
         self.lock().agent_mode.unwrap_or(self.fallback)
+    }
+
+    /// Whether the person has picked where Agents work by default.
+    pub(crate) fn agent_mode_picked(&self) -> bool {
+        self.lock().agent_mode.is_some()
     }
 
     /// The person picked where Agents work by default.
@@ -84,6 +104,7 @@ impl Settings {
         let Some(path) = &self.file else {
             return;
         };
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let text = {
             let state = self.lock();
             json!({
@@ -129,12 +150,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_broken_file_is_a_first_run() {
+    fn only_a_missing_file_is_a_first_run() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
+        let missing = Settings::load(Some(file.clone()), AgentMode::Background);
+        assert_eq!(missing.agent_mode(), AgentMode::Background);
+        assert!(!missing.agent_mode_picked());
+        assert!(!missing.setup_shown(), "a first run");
         std::fs::write(&file, "{ not json").unwrap();
-        let settings = Settings::load(Some(file), AgentMode::Background);
-        assert_eq!(settings.agent_mode(), AgentMode::Background);
-        assert!(!settings.setup_shown());
+        let broken = Settings::load(Some(file), AgentMode::Background);
+        assert_eq!(broken.agent_mode(), AgentMode::Background);
+        assert!(
+            broken.setup_shown(),
+            "not a first run: the wizard opened before"
+        );
     }
 }

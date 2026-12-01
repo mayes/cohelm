@@ -37,6 +37,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How many times the Helper tries to reach a Cohelm page, about once a
 /// second, before it gives up on it.
 const MAX_TRIES: u32 = 10;
+/// How many looks the Setup wizard waits for the extension to open in.
+const SETUP_TRIES: u32 = 60;
 
 fn page_prefix() -> String {
     format!("chrome-extension://{EXTENSION_ID}/")
@@ -65,6 +67,7 @@ pub(crate) async fn run(
     };
     // The first time Cohelm runs, the Setup wizard opens on its own.
     let mut setup_due = open_setup && !control.settings.setup_shown();
+    let mut setup_tries = 0;
     let mut events = browser.watch();
     let mut changed = control.agents.watch();
     let mut update = control.update.subscribe();
@@ -82,7 +85,9 @@ pub(crate) async fn run(
                 // Again, in case the button missed a tab last time.
                 pages.mark().await;
                 if setup_due {
-                    setup_due = !pages.open_setup().await;
+                    // Not for ever: without the extension it never opens.
+                    setup_tries += 1;
+                    setup_due = !pages.open_setup().await && setup_tries < SETUP_TRIES;
                 }
             }
             seen = changed.changed() => {
@@ -666,6 +671,7 @@ impl Pages {
             "tabs": self.control.tabs.to_json(),
             "background": self.control.background.to_json(),
             "defaultMode": self.control.settings.agent_mode().name(),
+            "defaultPicked": self.control.settings.agent_mode_picked(),
             "connect": connection_details(&self.mcp_url),
         });
         if self.reading_history.contains(target) {

@@ -29,8 +29,9 @@ pub struct HelperConfig {
     pub updates: Option<UpdateCheck>,
     /// Which of the person's tabs Agents may work in.
     pub tabs: TabPolicy,
-    /// Where an Agent works until the person picks a default, in the Setup
-    /// wizard or the Agents list: on screen or in a Background window.
+    /// Where an Agent works until the person picks a default in the Setup
+    /// wizard, or a place for that Agent in the Agents list: on screen or
+    /// in a Background window.
     pub agent_mode: AgentMode,
     /// Where the person's own settings are kept, such as their default. By
     /// default a file in the browser profile.

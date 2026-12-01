@@ -6,8 +6,8 @@ Its steps, each of which can be skipped, and all of which can be skipped at once
 
 1. **Bring your things.** "Import bookmarks" opens the browser's own import page (`chrome://settings/importData`). "Import passwords" opens the browser's Password Manager settings, where the person imports a file they exported from Chrome. Cohelm never reads another browser's files itself.
 2. **Sign in.** The person adds the sites they'll share with **Agents**, and Cohelm opens each in a tab to sign in. Only `http` and `https` addresses, with no name or password in them.
-3. **Where Agents work.** On screen or in the background. The pick is the person's default, kept in the same settings file. Until they pick, the Helper's start-up setting (`COHELM_AGENT_MODE`, on screen by default) holds. A pick for one Agent in the Agents list still wins over the default.
-4. **Connect an Agent.** The connection details, with Copy buttons, and a line that says the first Agent is connected once the person allows it.
+3. **Where Agents work.** On screen or in the background. The pick is the person's default, kept in the same settings file. Until they pick, nothing is ticked and the Helper's start-up setting (`COHELM_AGENT_MODE`, on screen by default) holds. A pick for one Agent in the Agents list still wins over the default.
+4. **Connect an Agent.** The connection details, with Copy buttons, and a line that says an Agent is connected once one the person allowed is connected now.
 5. **Pauses.** What stops at a **Pause**: sending, paying, submitting and deleting, and what Allow and Block do.
 
 ## Considered options
@@ -20,4 +20,7 @@ Its steps, each of which can be skipped, and all of which can be skipped at once
 
 - Imports depend on the browser's own import page. Whether Chromium's importer offers Chrome as a source, and how the password file import behaves, needs a check by hand on a real build on Mac and Windows.
 - The sign-in step only opens tabs: whether the person signs in is up to them.
+- The import pages are the browser's own, in ordinary tabs. Agents are kept off every page of the browser's own, whichever tab it's in, not only kept from opening one.
+- A settings file that's there but can't be read counts as the wizard having opened before, so a damaged file doesn't bring it back. The defaults hold until the person picks again.
+- Without the built-in extension the wizard can't open; the Helper stops trying after about a minute.
 - The tests turn the first-run opening off, except the wizard's own.

@@ -95,12 +95,48 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     })
     .await;
 
+    // An Agent can't work in the browser's own page, though the person
+    // opened it in a tab.
+    helper.agents().answer(TEST_AGENT, true);
+    let agent = connect_as(TEST_AGENT, &helper.mcp_url).await.unwrap();
+    let pages = call(&agent, "list_pages", json!({})).await;
+    let import: u64 = pages
+        .lines()
+        .find(|l| l.contains("chrome://settings/importData"))
+        .and_then(|l| l.split(':').next())
+        .and_then(|id| id.trim().parse().ok())
+        .unwrap_or_else(|| panic!("the import tab in {pages}"));
+    for (tool, arguments) in [
+        ("select_page", json!({ "pageId": import })),
+        ("take_snapshot", json!({ "pageId": import })),
+    ] {
+        let result = agent
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new(tool)
+                    .with_arguments(common::args(arguments)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true), "{tool} on the import page");
+    }
+    agent.cancel().await.unwrap();
+
     // The person adds the sites they'll share and opens them to sign in.
     assert_eq!(press(&probe, "next").await, "sign-in");
     let refused = in_wizard(
         &probe,
         "a refused address",
         "$('site').value = 'javascript:alert(1)'; $('add-site').requestSubmit(); \
+         return [$('site-error').textContent, $('sites').children.length];",
+    )
+    .await;
+    assert_ne!(refused[0], "", "{refused}");
+    assert_eq!(refused[1], 0, "{refused}");
+    let refused = in_wizard(
+        &probe,
+        "a refused address",
+        "$('site').value = 'https://ada:secret@mail.example.com'; \
+         $('add-site').requestSubmit(); \
          return [$('site-error').textContent, $('sites').children.length];",
     )
     .await;
@@ -123,6 +159,13 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     // Their default is the setting Background windows use.
     assert_eq!(press(&probe, "next").await, "mode");
     assert_eq!(helper.default_agent_mode(), AgentMode::OnScreen);
+    let ticked = in_wizard(
+        &probe,
+        "the choices",
+        "return document.querySelectorAll('input[name=mode]:checked').length;",
+    )
+    .await;
+    assert_eq!(ticked, 0, "nothing is picked until the person picks");
     in_wizard(
         &probe,
         "the background choice",
@@ -143,7 +186,13 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     )
     .await;
     assert_eq!(shown, json!(helper.mcp_url));
-    helper.agents().answer(TEST_AGENT, true);
+    // Allowed earlier isn't connected now.
+    in_wizard(
+        &probe,
+        "no Agent yet",
+        "return $('agent-status').textContent.includes('Waiting') || null;",
+    )
+    .await;
     let agent = connect_as(TEST_AGENT, &helper.mcp_url).await.unwrap();
     call(&agent, "list_pages", json!({})).await;
     in_wizard(
@@ -182,22 +231,32 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(probe.page_target("setup.html").await.unwrap().is_none());
     probe.open_cohelm_page("agents.html").await.unwrap();
+    let mut clicked = false;
     for _ in 0..100 {
-        let opened = probe
+        clicked = probe
             .run_in_cohelm_page(
                 "agents.html",
                 "document.getElementById('setup').click(), true",
             )
             .await
             .ok()
-            .flatten();
-        if opened.is_some() {
+            .flatten()
+            .is_some();
+        if clicked {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(clicked, "Set up in the Agents list");
     assert_eq!(press(&probe, "skip").await, "sign-in");
     assert_eq!(press(&probe, "skip").await, "mode");
+    let ticked = in_wizard(
+        &probe,
+        "the person's pick",
+        "return document.querySelector('input[name=mode]:checked')?.value ?? null;",
+    )
+    .await;
+    assert_eq!(ticked, "background");
     assert_eq!(press(&probe, "back").await, "sign-in");
     in_wizard(&probe, "skip setup", "$('skip-all').click(); return true;").await;
     until("the wizard closes when skipped", async || {

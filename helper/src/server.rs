@@ -286,16 +286,28 @@ impl Helper {
                 .unwrap_or_else(|| self.settings.agent_mode())
         });
         seen.in_background = opens_in == Some(AgentMode::Background);
+        // The page the step is on, unless it lists pages or opens a new
+        // one: for the history, and to keep Agents off the browser's own
+        // pages, such as an import page the person opened, which an Agent
+        // could otherwise reach in a shared tab.
+        let on = if request.name != "list_pages" && opens_in.is_none() {
+            let on = self.site_page(page_id_of(&request)).await;
+            if on.url.as_deref().is_some_and(browser_own_page) {
+                seen.own_page = true;
+                return Ok(seen.blocked(refusal(
+                    "That page is one of the browser's own, which are for the person, not Agents.",
+                )));
+            }
+            Some(on)
+        } else {
+            None
+        };
         // A risky step waits at a Pause until the person allows it.
-        let page = match self.look(&request).await {
+        let page = match self.look(&request, on.clone()).await {
             Ok(page) => page,
             Err(reason) => return Ok(seen.blocked(refusal(reason))),
         };
-        seen.url = page.url.clone();
-        if seen.url.is_none() && request.name != "list_pages" && opens_in.is_none() {
-            // Only for the history: which site the step is on.
-            seen.url = self.site_page(page_id_of(&request)).await.url;
-        }
+        seen.url = page.url.clone().or_else(|| on.and_then(|on| on.url));
         match pauses::classify(&request, &page) {
             Verdict::Go => {}
             Verdict::Refuse(reason) => return Ok(seen.blocked(refusal(reason))),
@@ -380,12 +392,19 @@ impl Helper {
     /// touches an element gets a fresh snapshot of that page, which Chrome
     /// DevTools MCP then uses to find the element, so the step acts on
     /// what the person is asked about.
-    async fn look(&self, request: &CallToolRequestParams) -> Result<Page, String> {
+    async fn look(
+        &self,
+        request: &CallToolRequestParams,
+        on: Option<Page>,
+    ) -> Result<Page, String> {
         let page_id = page_id_of(request);
         match pauses::need(request) {
             Need::Nothing => Ok(Page::default()),
             // Only to name the site, so a failed look still pauses.
-            Need::Site => Ok(self.site_page(page_id).await),
+            Need::Site => match on {
+                Some(on) => Ok(on),
+                None => Ok(self.site_page(page_id).await),
+            },
             Need::Snapshot => {
                 let cant = "Cohelm couldn't read the page to check this step, so it didn't run";
                 let mut args = serde_json::Map::new();
