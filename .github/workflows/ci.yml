@@ -115,10 +115,31 @@ jobs:
         working-directory: helper
 
   browser-scripts:
-    name: Browser build scripts
-    runs-on: ubuntu-latest
+    # The release builds run these scripts on Mac and Windows (Git's bash),
+    # so the test runs on Windows too, from a checkout with Git's Windows
+    # line-ending settings.
+    name: Browser build scripts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf true
       - uses: actions/checkout@v4
-      - run: shellcheck -x browser/scripts/*.sh browser/tests/*.sh browser/packaging/*.sh
-      - run: browser/tests/apply-cohelm.test.sh
+      - if: runner.os == 'Linux'
+        run: shellcheck -x browser/scripts/*.sh browser/tests/*.sh browser/packaging/*.sh
+      - shell: bash
+        run: browser/tests/apply-cohelm.test.sh
+      - name: The pinned platform tags exist
+        if: runner.os == 'Linux'
+        run: |
+          # shellcheck disable=SC1091
+          source browser/ungoogled-chromium.env
+          for repo_tag in "macos $UC_MACOS_TAG" "windows $UC_WINDOWS_TAG"; do
+            set -- $repo_tag
+            git ls-remote --exit-code --tags "https://github.com/ungoogled-software/ungoogled-chromium-$1.git" "refs/tags/$2" >/dev/null \
+              || { echo "::error::ungoogled-chromium-$1 has no tag $2"; exit 1; }
+          done
