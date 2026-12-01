@@ -89,6 +89,8 @@ pub fn helper_config(chrome: PathBuf, profile: &Path, first_page: &str) -> Helpe
     // These tests are about other things, so Agents may use every tab. The
     // tab tests set the person's choice themselves.
     config.tabs = TabPolicy::All;
+    // The Setup wizard's own tests open it; the rest don't want its tab.
+    config.open_setup = false;
     config
 }
 

@@ -48,6 +48,7 @@ pub(crate) async fn run(
     browser: Asker,
     control: Control,
     mcp_url: String,
+    open_setup: bool,
     cancel: CancellationToken,
 ) {
     let mut pages = Pages {
@@ -62,6 +63,8 @@ pub(crate) async fn run(
         mark_tries: 0,
         reading_history: HashSet::new(),
     };
+    // The first time Cohelm runs, the Setup wizard opens on its own.
+    let mut setup_due = open_setup && !control.settings.setup_shown();
     let mut events = browser.watch();
     let mut changed = control.agents.watch();
     let mut update = control.update.subscribe();
@@ -69,6 +72,7 @@ pub(crate) async fn run(
     let mut tabs_changed = control.tabs.watch();
     let mut windows_changed = control.background.watch();
     let mut history_changed = control.history.watch();
+    let mut settings_changed = control.settings.watch();
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
         tokio::select! {
@@ -77,6 +81,9 @@ pub(crate) async fn run(
                 pages.look().await;
                 // Again, in case the button missed a tab last time.
                 pages.mark().await;
+                if setup_due {
+                    setup_due = !pages.open_setup().await;
+                }
             }
             seen = changed.changed() => {
                 if seen.is_err() {
@@ -109,6 +116,12 @@ pub(crate) async fn run(
                     return;
                 }
                 pages.history_changed().await;
+            }
+            seen = settings_changed.changed() => {
+                if seen.is_err() {
+                    return;
+                }
+                pages.push_all().await;
             }
             seen = windows_changed.changed() => {
                 if seen.is_err() {
@@ -545,6 +558,33 @@ impl Pages {
         }
     }
 
+    /// Open the Setup wizard in a tab of the person's window. True once
+    /// it's open.
+    async fn open_setup(&self) -> bool {
+        // Not before the extension is running, or the tab would show an
+        // error page instead.
+        let running = self
+            .browser
+            .ask("Target.getTargets", json!({}))
+            .await
+            .is_ok_and(|targets| {
+                targets["targetInfos"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(background))
+            });
+        if !running {
+            return false;
+        }
+        self.browser
+            .ask(
+                "Target.createTarget",
+                json!({ "url": format!("{}setup.html", page_prefix()) }),
+            )
+            .await
+            .inspect(|_| self.control.settings.mark_setup_shown())
+            .is_ok()
+    }
+
     async fn on_answer(&mut self, target: &str, said: &Value) {
         let agents = self.control.agents.clone();
         if said["hello"] == true {
@@ -554,6 +594,11 @@ impl Pages {
             self.push(target).await;
         } else if said["clearHistory"] == true {
             self.control.history.clear();
+        } else if let Some(mode) = said["defaultMode"]
+            .as_str()
+            .and_then(|m| m.parse::<AgentMode>().ok())
+        {
+            self.control.settings.set_agent_mode(mode);
         } else if let Some(allow) = said["allow"].as_bool() {
             // A prompt answers for the one thing it asks about.
             if let Some(prompt) = self.prompts.remove(target) {
@@ -620,7 +665,7 @@ impl Pages {
             "agents": self.control.agents.snapshot().to_json(),
             "tabs": self.control.tabs.to_json(),
             "background": self.control.background.to_json(),
-            "defaultMode": self.control.agent_mode.name(),
+            "defaultMode": self.control.settings.agent_mode().name(),
             "connect": connection_details(&self.mcp_url),
         });
         if self.reading_history.contains(target) {

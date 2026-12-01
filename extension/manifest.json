@@ -12,6 +12,10 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "options_ui": {
+    "page": "setup.html",
+    "open_in_tab": true
+  },
   "action": {
     "default_title": "Cohelm",
     "default_popup": "agents.html"

@@ -29,9 +29,14 @@ pub struct HelperConfig {
     pub updates: Option<UpdateCheck>,
     /// Which of the person's tabs Agents may work in.
     pub tabs: TabPolicy,
-    /// Where an Agent works until the person picks for it: on screen or in
-    /// a Background window.
+    /// Where an Agent works until the person picks a default, in the Setup
+    /// wizard or the Agents list: on screen or in a Background window.
     pub agent_mode: AgentMode,
+    /// Where the person's own settings are kept, such as their default. By
+    /// default a file in the browser profile.
+    pub settings_file: Option<PathBuf>,
+    /// Open the Setup wizard the first time Cohelm runs with this profile.
+    pub open_setup: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +69,8 @@ impl HelperConfig {
             listen,
             agents_file: Some(browser.profile_dir.join("Cohelm Agents.json")),
             history_file: Some(browser.profile_dir.join("Cohelm History.jsonl")),
+            settings_file: Some(browser.profile_dir.join("Cohelm Settings.json")),
+            open_setup: true,
             browser,
             devtools: DevtoolsCommand::default(),
             approval_wait: Duration::from_secs(60),

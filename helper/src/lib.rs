@@ -13,6 +13,7 @@ mod layout;
 mod pages;
 mod pauses;
 mod server;
+mod settings;
 mod tabs;
 mod updates;
 

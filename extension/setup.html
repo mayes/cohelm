@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Set up · Cohelm</title>
+    <link rel="stylesheet" href="cohelm.css">
+    <style>
+      body { max-width: 560px; margin: 0 auto; padding-top: 40px; }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+      .steps { display: flex; gap: 6px; margin: 16px 0 24px; padding: 0; list-style: none; }
+      .steps li { flex: 1; height: 4px; border-radius: 2px; background: var(--line); }
+      .steps li.done, .steps li.now { background: var(--accent); }
+      .steps li.now { opacity: .55; }
+      section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 20px; }
+      section h2 { margin-top: 0; }
+      .lead { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
+      .choices { display: grid; gap: 8px; margin: 12px 0; }
+      .choice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
+      .choice:has(input:checked) { border-color: var(--accent); }
+      .choice input { margin-top: 3px; accent-color: var(--accent); }
+      .choice span { display: block; }
+      .choice .muted { font-size: 12px; }
+      .add { display: flex; gap: 6px; }
+      .add input { flex: 1; font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+      .add input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+      #sites { margin: 8px 0 0; padding: 0; list-style: none; }
+      #sites li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+      #sites li:first-child { border-top: 0; }
+      #sites li span { flex: 1; overflow-wrap: anywhere; }
+      .pause-list { margin: 8px 0 12px; padding-left: 20px; }
+      .pause-list li { margin: 2px 0; }
+      .error { color: var(--danger); font-size: 12px; min-height: 1.4em; margin: 4px 0 0; }
+      nav { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+      nav #back { margin-right: auto; }
+      #agent-status.ok { color: var(--text); font-weight: 500; }
+    </style>
+  </head>
+  <body data-step="import">
+    <header>
+      <h1>Set up Cohelm</h1>
+      <button id="skip-all">Skip setup</button>
+    </header>
+    <p id="status" class="muted">Connecting to Cohelm…</p>
+    <ol class="steps" aria-label="Steps">
+      <li data-for="import"></li>
+      <li data-for="sign-in"></li>
+      <li data-for="mode"></li>
+      <li data-for="connect"></li>
+      <li data-for="pause"></li>
+    </ol>
+
+    <section data-step="import">
+      <h2>1 of 5 · Bring your things</h2>
+      <p class="lead">Bring in your bookmarks and saved passwords.</p>
+      <p>Cohelm can import bookmarks from Chrome or another browser. For passwords, export them from Chrome's Password Manager settings first, then import that file here.</p>
+      <div class="actions">
+        <button id="import-bookmarks">Import bookmarks</button>
+        <button id="import-passwords">Import passwords</button>
+      </div>
+    </section>
+
+    <section data-step="sign-in" hidden>
+      <h2>2 of 5 · Sign in</h2>
+      <p class="lead">Sign in to the sites you'll share with Agents.</p>
+      <p>Agents use the sessions you're signed in to in Cohelm. Importing from Chrome doesn't bring those, so sign in once here.</p>
+      <form class="add" id="add-site">
+        <input id="site" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="mail.example.com" aria-label="Site address">
+        <button type="submit">Add</button>
+      </form>
+      <p id="site-error" class="error" role="alert"></p>
+      <ul id="sites"></ul>
+      <div class="actions">
+        <button id="open-sites" class="primary" disabled>Open them to sign in</button>
+      </div>
+    </section>
+
+    <section data-step="mode" hidden>
+      <h2>3 of 5 · Where Agents work</h2>
+      <p class="lead">Where should Agents work by default?</p>
+      <div class="choices" role="radiogroup">
+        <label class="choice">
+          <input type="radio" name="mode" value="onScreen">
+          <span><span>On screen</span><span class="muted">In tabs beside yours, where you can watch.</span></span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="mode" value="background">
+          <span><span>In the background</span><span class="muted">In minimized windows of their own, on your sessions. You can bring one up any time.</span></span>
+        </label>
+      </div>
+      <p class="muted">You can pick for each Agent later, in the Agents list.</p>
+    </section>
+
+    <section data-step="connect" hidden>
+      <h2>4 of 5 · Connect an Agent</h2>
+      <p class="lead">Add Cohelm to your first MCP client.</p>
+      <p class="label">Address, for any MCP client</p>
+      <div class="copy"><code id="url"></code><button data-copy="url">Copy</button></div>
+      <p class="label">Claude Code</p>
+      <div class="copy"><code id="claudeCode"></code><button data-copy="claudeCode">Copy</button></div>
+      <p class="label">MCP client config</p>
+      <div class="copy"><code id="json"></code><button data-copy="json">Copy</button></div>
+      <p id="agent-status" class="muted">Waiting for your first Agent. Cohelm asks you to allow it when it connects.</p>
+    </section>
+
+    <section data-step="pause" hidden>
+      <h2>5 of 5 · Pauses</h2>
+      <p class="lead">You say yes to the steps that matter.</p>
+      <p>Before an Agent does any of these, Cohelm stops at a Pause and asks you:</p>
+      <ul class="pause-list">
+        <li>sends a message</li>
+        <li>pays or buys</li>
+        <li>submits a form</li>
+        <li>deletes something</li>
+      </ul>
+      <p><strong>Allow</strong> lets that one step go ahead. <strong>Block</strong> stops it. If you don't answer in time, it's blocked.</p>
+    </section>
+
+    <nav>
+      <button id="back" hidden>Back</button>
+      <button id="skip">Skip this step</button>
+      <button id="next" class="primary">Next</button>
+    </nav>
+    <script type="module" src="setup.js"></script>
+  </body>
+</html>

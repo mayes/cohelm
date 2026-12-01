@@ -33,6 +33,7 @@ use crate::{
     history::{History, Outcome, Place},
     pages,
     pauses::{self, Answer, Need, Page, Pauses, Step, Verdict},
+    settings::Settings,
     tabs::{self, TabAct, TabState, Tabs},
     updates::{self, Update},
 };
@@ -131,8 +132,8 @@ struct Helper {
     pause_wait: Option<Duration>,
     tabs: Arc<Tabs>,
     background: Arc<Background>,
-    /// Where an Agent works until the person picks for it.
-    agent_mode: AgentMode,
+    /// The person's settings, such as where Agents work until they pick.
+    settings: Arc<Settings>,
     /// One new page opens at a time, so each opens where its Agent works.
     opening: Arc<tokio::sync::Mutex<()>>,
     history: Arc<History>,
@@ -279,8 +280,11 @@ impl Helper {
             return Ok(seen.blocked(refusal(reason)));
         }
         // Where a new page would open, as the Agent works when it asks.
-        let opens_in = (request.name == "new_page")
-            .then(|| self.agents.mode_picked(name).unwrap_or(self.agent_mode));
+        let opens_in = (request.name == "new_page").then(|| {
+            self.agents
+                .mode_picked(name)
+                .unwrap_or_else(|| self.settings.agent_mode())
+        });
         seen.in_background = opens_in == Some(AgentMode::Background);
         // A risky step waits at a Pause until the person allows it.
         let page = match self.look(&request).await {
@@ -494,8 +498,8 @@ pub(crate) struct Control {
     pub pauses: Arc<Pauses>,
     pub tabs: Arc<Tabs>,
     pub background: Arc<Background>,
-    /// Where an Agent works until the person picks for it.
-    pub agent_mode: AgentMode,
+    /// The person's settings, such as where Agents work until they pick.
+    pub settings: Arc<Settings>,
     /// What Agents did and how the person answered each Pause.
     pub history: Arc<History>,
 }
@@ -566,6 +570,12 @@ impl RunningHelper {
     /// keeps it on this computer.
     pub fn history(&self) -> &History {
         &self.control.history
+    }
+
+    /// Where Agents work until the person picks for one: their default from
+    /// the Setup wizard, or the start-up setting.
+    pub fn default_agent_mode(&self) -> AgentMode {
+        self.control.settings.agent_mode()
     }
 
     /// The Background windows open now, as Cohelm's Agents list shows them:
@@ -896,7 +906,10 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         pauses: Arc::new(Pauses::default()),
         tabs: tabs.clone(),
         background: background.clone(),
-        agent_mode: config.agent_mode,
+        settings: Arc::new(Settings::load(
+            config.settings_file.clone(),
+            config.agent_mode,
+        )),
         history: Arc::new(History::load(config.history_file.clone())),
     };
     if let Some(check) = config.updates.clone() {
@@ -915,7 +928,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         pause_wait: can_ask.then_some(config.pause_wait),
         tabs,
         background,
-        agent_mode: config.agent_mode,
+        settings: control.settings.clone(),
         opening: Arc::default(),
         history: control.history.clone(),
     };
@@ -939,6 +952,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
             browser.clone(),
             control.clone(),
             mcp_url.clone(),
+            config.open_setup,
             cancel.child_token(),
         ));
     }
