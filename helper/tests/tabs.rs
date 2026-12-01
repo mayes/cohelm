@@ -27,13 +27,18 @@ async fn page_of(probe: &BrowserProbe, part: &str) -> String {
     panic!("no page at {part}");
 }
 
-/// Call list_pages until `done` holds for what it shows.
-async fn listing_until(agent: &Agent, what: &str, done: impl Fn(&str) -> bool) -> String {
+/// Call list_pages until `done` holds for what it shows. Gives that last
+/// listing and every listing on the way, since Cohelm tells the Agent what
+/// happened once, on its next call, which may come a moment before Chrome
+/// DevTools MCP has caught up with the change.
+async fn listing_until(agent: &Agent, what: &str, done: impl Fn(&str) -> bool) -> (String, String) {
     let mut shown = String::new();
+    let mut all = String::new();
     for _ in 0..50 {
         shown = call(agent, "list_pages", json!({})).await;
+        all.push_str(&shown);
         if done(&shown) {
-            return shown;
+            return (shown, all);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -130,7 +135,7 @@ async fn agents_see_only_the_tabs_the_person_shares_until_they_take_over() {
     // The person shares it: the Agent sees it and works there.
     helper.act_on_tab(TabAct::Share, &page).await.unwrap();
     assert_eq!(helper.tab_state(&page), TabState::Shared);
-    let shown = listing_until(&agent, "the shared tab", |s| s.contains("/sign-in")).await;
+    let (shown, _) = listing_until(&agent, "the shared tab", |s| s.contains("/sign-in")).await;
     assert!(!shown.contains("aren't shared with you"), "{shown}");
     until("the Agent works in the shared tab", || {
         helper.agent_working_in(&page)
@@ -143,8 +148,8 @@ async fn agents_see_only_the_tabs_the_person_shares_until_they_take_over() {
     // why, and the mark clears.
     helper.act_on_tab(TabAct::TakeOver, &page).await.unwrap();
     assert_eq!(helper.tab_state(&page), TabState::TakenOver);
-    let shown = listing_until(&agent, "the tab gone", |s| !s.contains("/sign-in")).await;
-    assert!(shown.contains("took over the tab"), "{shown}");
+    let (_, said) = listing_until(&agent, "the tab gone", |s| !s.contains("/sign-in")).await;
+    assert!(said.contains("took over the tab"), "{said}");
     assert!(!helper.agent_working_in(&page));
     mark_becomes(&probe, &page, "").await;
 
@@ -164,14 +169,14 @@ async fn agents_see_only_the_tabs_the_person_shares_until_they_take_over() {
     // They hand it back as it now stands.
     helper.act_on_tab(TabAct::HandBack, &page).await.unwrap();
     assert_eq!(helper.tab_state(&page), TabState::Shared);
-    let shown = listing_until(&agent, "the tab handed back", |s| s.contains("/account")).await;
-    assert!(shown.contains("handed back"), "{shown}");
+    let (_, said) = listing_until(&agent, "the tab handed back", |s| s.contains("/account")).await;
+    assert!(said.contains("handed back"), "{said}");
 
     // Then they stop sharing it, and it's private again.
     helper.act_on_tab(TabAct::Unshare, &page).await.unwrap();
     assert_eq!(helper.tab_state(&page), TabState::Private);
-    let shown = listing_until(&agent, "the tab unshared", |s| !s.contains("/account")).await;
-    assert!(shown.contains("stopped sharing"), "{shown}");
+    let (_, said) = listing_until(&agent, "the tab unshared", |s| !s.contains("/account")).await;
+    assert!(said.contains("stopped sharing"), "{said}");
 
     agent.cancel().await.unwrap();
     helper.stop().await;
