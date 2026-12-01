@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     EXTENSION_ID,
+    background::AgentMode,
     bridge::Asker,
     config::HelperError,
     server::Control,
@@ -64,11 +65,16 @@ pub(crate) async fn run(
     let mut update = control.update.subscribe();
     let mut paused = control.pauses.watch();
     let mut tabs_changed = control.tabs.watch();
+    let mut windows_changed = control.background.watch();
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            _ = look.tick() => pages.look().await,
+            _ = look.tick() => {
+                pages.look().await;
+                // Again, in case the button missed a tab last time.
+                pages.mark().await;
+            }
             seen = changed.changed() => {
                 if seen.is_err() {
                     return;
@@ -93,6 +99,12 @@ pub(crate) async fn run(
                     return;
                 }
                 pages.mark().await;
+                pages.push_all().await;
+            }
+            seen = windows_changed.changed() => {
+                if seen.is_err() {
+                    return;
+                }
                 pages.push_all().await;
             }
             event = events.recv() => match event {
@@ -161,7 +173,7 @@ impl Pages {
             .cloned()
             .collect();
         for target in gone {
-            self.closed(&target);
+            self.closed(&target).await;
         }
         for target in open {
             self.found(&target).await;
@@ -183,7 +195,7 @@ impl Pages {
             }
             "Target.targetDestroyed" => {
                 if let Some(target) = event["params"]["targetId"].as_str() {
-                    self.closed(target);
+                    self.closed(target).await;
                 }
             }
             "Target.detachedFromTarget" => {
@@ -253,7 +265,7 @@ impl Pages {
         Ok(session)
     }
 
-    fn closed(&mut self, target: &str) {
+    async fn closed(&mut self, target: &str) {
         self.attached.remove(target);
         self.failed.remove(target);
         // Closing the prompt without answering declines, for now: the Agent
@@ -264,7 +276,10 @@ impl Pages {
                 self.control.agents.answer(&name, false);
             }
             // Closing a Pause without answering blocks the step.
-            Some(Prompt::Pause(id)) => self.control.pauses.answer(id, false),
+            Some(Prompt::Pause(id)) => {
+                self.control.pauses.answer(id, false);
+                self.unnotify(target).await;
+            }
             _ => {}
         }
     }
@@ -306,30 +321,12 @@ impl Pages {
         if self.marked.as_ref() == Some(&wanted) {
             return;
         }
-        let Some(worker) = self.worker().await else {
-            return;
-        };
-        let set = self
-            .browser
-            .ask_in(
-                &worker,
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!(
-                        "globalThis.cohelmMark?.({})",
-                        json!({ "update": wanted.0, "working": wanted.1 })
-                    ),
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                }),
-            )
-            .await;
-        match set {
-            Ok(r) if r["result"]["value"] == true => self.marked = Some(wanted),
-            Ok(_) => {}
-            // The session is gone, perhaps with news of it missed: attach
-            // again next time.
-            Err(_) => self.worker = None,
+        let expression = format!(
+            "globalThis.cohelmMark?.({})",
+            json!({ "update": wanted.0, "working": wanted.1 })
+        );
+        if self.in_worker(&expression).await {
+            self.marked = Some(wanted);
         }
     }
 
@@ -376,6 +373,7 @@ impl Pages {
     async fn close_prompts(&mut self, targets: Vec<String>) {
         for target in targets {
             self.prompts.remove(&target);
+            self.unnotify(&target).await;
             let _ = self
                 .browser
                 .ask("Target.closeTarget", json!({ "targetId": target }))
@@ -388,22 +386,41 @@ impl Pages {
             Prompt::Agent(_) => PROMPT,
             Prompt::Pause(_) => PAUSE,
         };
-        let opened = self
-            .browser
-            .ask(
-                "Target.createTarget",
-                json!({
-                    "url": format!("{}{page}", page_prefix()),
-                    "newWindow": true,
-                    "width": 440,
-                    "height": 400,
-                }),
-            )
-            .await;
+        // A Pause for an Agent working in a Background window doesn't jump
+        // onto the screen: it waits minimized and raises a notification,
+        // which brings it up (ADR 0010).
+        let quiet = match prompt {
+            Prompt::Pause(id) => self
+                .control
+                .pauses
+                .waiting()
+                .into_iter()
+                .find(|w| w.id == id)
+                .filter(|w| !self.control.background.pages_of(&w.agent).is_empty()),
+            Prompt::Agent(_) => None,
+        };
+        let mut params = json!({
+            "url": format!("{}{page}", page_prefix()),
+            "newWindow": true,
+            "width": 440,
+            "height": 400,
+        });
+        if quiet.is_some() {
+            params["windowState"] = json!("minimized");
+            params["background"] = json!(true);
+        }
+        let opened = self.browser.ask("Target.createTarget", params).await;
         match opened.map(|o| o["targetId"].as_str().map(str::to_owned)) {
             Ok(Some(target)) => {
                 self.prompts.insert(target.clone(), prompt);
                 self.found(&target).await;
+                if let Some(waiting) = quiet {
+                    let says = waiting.to_json()["says"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.notify(&target, &says).await;
+                }
             }
             Ok(None) | Err(_) => {
                 tracing::warn!("couldn't open Cohelm's prompt: {prompt:?}");
@@ -415,13 +432,58 @@ impl Pages {
         }
     }
 
+    /// Raise a system notification for the Pause waiting in `target`;
+    /// clicking it brings the Pause up.
+    async fn notify(&mut self, target: &str, says: &str) {
+        let call = json!({ "page": target, "title": "Cohelm is waiting for you", "message": says });
+        if !self
+            .in_worker(&format!("globalThis.cohelmNotify?.({call})"))
+            .await
+        {
+            tracing::warn!("couldn't raise a notification for a Pause");
+        }
+    }
+
+    /// Take away a Pause's notification, if it raised one.
+    async fn unnotify(&mut self, target: &str) {
+        let page = json!(target);
+        self.in_worker(&format!("globalThis.cohelmUnnotify?.({page})"))
+            .await;
+    }
+
+    /// Run `expression` in the extension's background worker; whether it
+    /// returned true.
+    async fn in_worker(&mut self, expression: &str) -> bool {
+        let Some(worker) = self.worker().await else {
+            return false;
+        };
+        let ran = self
+            .browser
+            .ask_in(
+                &worker,
+                "Runtime.evaluate",
+                json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
+            )
+            .await;
+        match ran {
+            Ok(r) => r["result"]["value"] == true,
+            // The session is gone, perhaps with news of it missed: attach
+            // again next time.
+            Err(_) => {
+                self.worker = None;
+                false
+            }
+        }
+    }
+
     async fn on_answer(&mut self, target: &str, said: &Value) {
-        let agents = &self.control.agents;
+        let agents = self.control.agents.clone();
         if said["hello"] == true {
             self.push(target).await;
         } else if let Some(allow) = said["allow"].as_bool() {
             // A prompt answers for the one thing it asks about.
             if let Some(prompt) = self.prompts.remove(target) {
+                self.unnotify(target).await;
                 match prompt {
                     Prompt::Agent(name) => agents.answer(&name, allow),
                     Prompt::Pause(id) => self.control.pauses.answer(id, allow),
@@ -437,6 +499,17 @@ impl Pages {
             }
         } else if let Some(name) = said["disconnect"].as_str() {
             self.control.disconnect(name).await;
+        } else if let (Some(name), Some(mode)) = (
+            said["mode"]["agent"].as_str(),
+            said["mode"]["mode"]
+                .as_str()
+                .and_then(|m| m.parse::<AgentMode>().ok()),
+        ) {
+            // Only for an Agent the person has allowed: a name is no Agent
+            // until then.
+            if agents.snapshot().allowed.iter().any(|n| n == name) {
+                agents.pick_mode(name, mode);
+            }
         } else if let (Some(act), Some(page)) = (
             said["tab"]["act"].as_str().and_then(TabAct::named),
             said["tab"]["page"].as_str(),
@@ -472,6 +545,8 @@ impl Pages {
             "version": env!("CARGO_PKG_VERSION"),
             "agents": self.control.agents.snapshot().to_json(),
             "tabs": self.control.tabs.to_json(),
+            "background": self.control.background.to_json(),
+            "defaultMode": self.control.agent_mode.name(),
             "connect": connection_details(&self.mcp_url),
         });
         let _ = self

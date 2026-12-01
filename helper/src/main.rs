@@ -81,6 +81,14 @@ async fn main() -> anyhow::Result<()> {
             .parse()
             .map_err(|e| anyhow::anyhow!("COHELM_TABS: {e}"))?;
     }
+    // Where an Agent works until the person picks for it: in tabs on the
+    // screen ("onScreen", the default) or in a Background window
+    // ("background"). The setup wizard sets this too (ADR 0010).
+    if let Ok(mode) = std::env::var("COHELM_AGENT_MODE") {
+        config.agent_mode = mode
+            .parse()
+            .map_err(|e| anyhow::anyhow!("COHELM_AGENT_MODE: {e}"))?;
+    }
     if let Ok(script) = std::env::var("COHELM_DEVTOOLS_MCP") {
         config.devtools = DevtoolsCommand::node_script(script);
     } else if let Some(layout) = &installed {

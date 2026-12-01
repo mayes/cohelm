@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -23,6 +23,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{
     agents::{Agents, SessionId},
     backend::{self, Backend},
+    background::{AgentMode, Background},
     bridge, browser,
     config::{HelperConfig, HelperError},
     pages,
@@ -93,6 +94,11 @@ struct Helper {
     /// Cohelm can ask them.
     pause_wait: Option<Duration>,
     tabs: Arc<Tabs>,
+    background: Arc<Background>,
+    /// Where an Agent works until the person picks for it.
+    agent_mode: AgentMode,
+    /// One new page opens at a time, so each opens where its Agent works.
+    opening: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ServerHandler for Helper {
@@ -133,7 +139,18 @@ impl ServerHandler for Helper {
             return Ok(CallToolResult::error(vec![ContentBlock::text(refusal.to_string())]).into());
         }
         let listing = request.name == "list_pages";
-        let mut response = self.run_tool(request, &name, &context).await?;
+        self.background.doing(&name, &request.name);
+        let mut response = if request.name == "new_page" {
+            let _one_at_a_time = self.opening.lock().await;
+            let mode = self.agents.mode_picked(&name).unwrap_or(self.agent_mode);
+            self.background
+                .next_page_for((mode == AgentMode::Background).then_some(name.as_str()));
+            let response = self.run_tool(request, &name, &context).await;
+            self.background.next_page_for(None);
+            response?
+        } else {
+            self.run_tool(request, &name, &context).await?
+        };
         // Tell the Agent what the person did about tabs since its last call.
         if let CallToolResponse::Complete(result) = &mut response {
             if listing {
@@ -361,6 +378,9 @@ pub(crate) struct Control {
     pub update: Arc<watch::Sender<Option<Update>>>,
     pub pauses: Arc<Pauses>,
     pub tabs: Arc<Tabs>,
+    pub background: Arc<Background>,
+    /// Where an Agent works until the person picks for it.
+    pub agent_mode: AgentMode,
 }
 
 impl Control {
@@ -421,6 +441,12 @@ impl RunningHelper {
     /// it.
     pub fn agent_working_in(&self, page: &str) -> bool {
         self.control.tabs.working_in(page)
+    }
+
+    /// The Background windows open now, as Cohelm's Agents list shows them:
+    /// each with its page, Agent, title, address and what it's doing.
+    pub fn background_windows(&self) -> serde_json::Value {
+        self.control.background.to_json()
     }
 
     /// A newer Cohelm, if the Helper has seen one.
@@ -499,6 +525,25 @@ impl BrowserProbe {
             .find(|t| t["type"] == "page" && t["url"].as_str().is_some_and(|u| u.contains(part)))
             .and_then(|t| t["targetId"].as_str())
             .map(str::to_owned))
+    }
+
+    /// The window a page is in, and its state, such as `normal` or
+    /// `minimized`. For tests.
+    pub async fn window_of(&self, page: &str) -> Result<(i64, String), HelperError> {
+        let window = self
+            .browser
+            .ask(
+                "Browser.getWindowForTarget",
+                serde_json::json!({ "targetId": page }),
+            )
+            .await?;
+        Ok((
+            window["windowId"].as_i64().unwrap_or_default(),
+            window["bounds"]["windowState"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        ))
     }
 
     /// Open one of Cohelm's own pages, such as `agents.html`, in a new
@@ -634,7 +679,13 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
     };
     let addr = listener.local_addr()?;
     let tabs = Arc::new(Tabs::new(config.tabs));
-    let mut bridge = bridge::start(browser::launch(&config.browser)?, tabs.clone()).await?;
+    let background = Arc::new(Background::new());
+    let mut bridge = bridge::start(
+        browser::launch(&config.browser)?,
+        tabs.clone(),
+        background.clone(),
+    )
+    .await?;
     // Only this user can read the folder (it's created 0700). Chrome DevTools
     // MCP reads the file once on start, so it's removed as soon as the
     // browser answers.
@@ -670,6 +721,8 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         update: Arc::new(watch::Sender::new(None)),
         pauses: Arc::new(Pauses::default()),
         tabs: tabs.clone(),
+        background: background.clone(),
+        agent_mode: config.agent_mode,
     };
     if let Some(check) = config.updates.clone() {
         tokio::spawn(updates::run(
@@ -686,7 +739,15 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         pauses: control.pauses.clone(),
         pause_wait: can_ask.then_some(config.pause_wait),
         tabs,
+        background,
+        agent_mode: config.agent_mode,
+        opening: Arc::default(),
     };
+    tokio::spawn(close_background_windows(
+        browser.clone(),
+        control.clone(),
+        cancel.child_token(),
+    ));
     let service: StreamableHttpService<Helper, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(helper.clone()),
         control.sessions.clone(),
@@ -762,6 +823,39 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         browser,
         control,
     })
+}
+
+/// Close an Agent's Background windows once it has gone: it finished and
+/// its connection closed, or the person disconnected it.
+async fn close_background_windows(
+    browser: bridge::Asker,
+    control: Control,
+    cancel: CancellationToken,
+) {
+    let mut changed = control.agents.watch();
+    let mut connected: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let now: BTreeSet<String> = control.agents.snapshot().connected.into_iter().collect();
+        for gone in connected.difference(&now) {
+            for page in control.background.pages_of(gone) {
+                tracing::info!("closing a Background window of {gone}, which has gone");
+                let _ = browser
+                    .ask(
+                        "Target.closeTarget",
+                        serde_json::json!({ "targetId": page }),
+                    )
+                    .await;
+            }
+        }
+        connected = now;
+        if cancel
+            .run_until_cancelled(changed.changed())
+            .await
+            .is_none_or(|r| r.is_err())
+        {
+            return;
+        }
+    }
 }
 
 /// Refuse a connection from another machine. The Helper listens on loopback

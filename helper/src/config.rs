@@ -1,7 +1,8 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use crate::{
-    backend::DevtoolsCommand, browser::BrowserCommand, tabs::TabPolicy, updates::UpdateCheck,
+    backend::DevtoolsCommand, background::AgentMode, browser::BrowserCommand, tabs::TabPolicy,
+    updates::UpdateCheck,
 };
 
 /// How the Helper is started.
@@ -25,6 +26,9 @@ pub struct HelperConfig {
     pub updates: Option<UpdateCheck>,
     /// Which of the person's tabs Agents may work in.
     pub tabs: TabPolicy,
+    /// Where an Agent works until the person picks for it: on screen or in
+    /// a Background window.
+    pub agent_mode: AgentMode,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +66,7 @@ impl HelperConfig {
             pause_wait: crate::pauses::PAUSE_WAIT,
             updates: None,
             tabs: TabPolicy::default(),
+            agent_mode: AgentMode::default(),
         }
     }
 

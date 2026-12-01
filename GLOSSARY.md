@@ -29,7 +29,7 @@ The hold Cohelm puts on a **Risky step** until the person allows or blocks it.
 _Avoid_: approval prompt, confirmation
 
 **Background window**:
-A Cohelm window on the person's same sessions where an **Agent** works out of sight until the person brings it up.
+A minimized Cohelm window on the person's same sessions where an **Agent** works out of sight until the person brings it up. Each **Agent** works on screen or in Background windows, as the person picks for it; a setting holds the default.
 _Avoid_: headless browser, hidden tab
 
 **Setup wizard**:

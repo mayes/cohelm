@@ -21,6 +21,8 @@ use std::{
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
+use crate::background::AgentMode;
+
 /// An MCP session, as the Helper's HTTP server names it.
 pub type SessionId = Arc<str>;
 
@@ -91,6 +93,8 @@ struct State {
     asking: BTreeMap<String, Vec<oneshot::Sender<bool>>>,
     /// Agents that have called a tool since they were allowed.
     seen: BTreeMap<String, Seen>,
+    /// Where each Agent works, for those the person picked for.
+    modes: BTreeMap<String, AgentMode>,
 }
 
 struct Seen {
@@ -105,6 +109,8 @@ pub struct Snapshot {
     pub connected: Vec<String>,
     pub allowed: Vec<String>,
     pub declined: Vec<String>,
+    /// The Agents the person picked a place to work for.
+    pub modes: BTreeMap<String, AgentMode>,
 }
 
 impl Snapshot {
@@ -114,6 +120,11 @@ impl Snapshot {
             "connected": self.connected,
             "allowed": self.allowed,
             "declined": self.declined,
+            "modes": self
+                .modes
+                .iter()
+                .map(|(name, mode)| (name.clone(), json!(mode.name())))
+                .collect::<serde_json::Map<_, _>>(),
         })
     }
 }
@@ -122,10 +133,18 @@ impl Agents {
     /// Load the allowed Agents from `file`, if given. A missing or unreadable
     /// file means no Agent is allowed yet.
     pub(crate) fn load(file: Option<PathBuf>) -> Arc<Self> {
-        let allowed = file
+        let saved = file
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let modes = saved
+            .as_ref()
+            .and_then(|saved| saved["modes"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, mode)| Some((name_of(name).ok()?, mode.as_str()?.parse().ok()?)))
+            .collect();
+        let allowed = saved
             .map(|saved| {
                 saved["allowed"]
                     .as_array()
@@ -139,6 +158,7 @@ impl Agents {
         Arc::new(Self {
             state: Mutex::new(State {
                 allowed,
+                modes,
                 ..State::default()
             }),
             changed: watch::channel(0).0,
@@ -229,7 +249,6 @@ impl Agents {
             state.seen.remove(&name);
         }
         let waiting = state.asking.remove(&name).unwrap_or_default();
-        let allowed = state.allowed.clone();
         drop(state);
         tracing::info!(
             "the person {} {name}",
@@ -238,7 +257,26 @@ impl Agents {
         for answer in waiting {
             let _ = answer.send(allow);
         }
-        self.save(&allowed);
+        self.save();
+        self.bump();
+    }
+
+    /// Where the person wants `name` to work, if they picked.
+    pub fn mode_picked(&self, name: &str) -> Option<AgentMode> {
+        let name = name_of(name).ok()?;
+        self.lock().modes.get(&name).copied()
+    }
+
+    /// The person's pick of where `name` works, remembered across restarts.
+    pub fn pick_mode(&self, name: &str, mode: AgentMode) {
+        let Ok(name) = name_of(name) else {
+            return;
+        };
+        if self.lock().modes.insert(name.clone(), mode) == Some(mode) {
+            return;
+        }
+        tracing::info!("the person set {name} to work {}", mode.name());
+        self.save();
         self.bump();
     }
 
@@ -255,10 +293,9 @@ impl Agents {
             .remove(&name)
             .map(|s| s.sessions.into_iter().collect())
             .unwrap_or_default();
-        let allowed = state.allowed.clone();
         drop(state);
         tracing::info!("the person disconnected {name}");
-        self.save(&allowed);
+        self.save();
         self.bump();
         sessions
     }
@@ -298,6 +335,7 @@ impl Agents {
             connected: state.seen.keys().cloned().collect(),
             allowed: state.allowed.iter().cloned().collect(),
             declined: state.declined.iter().cloned().collect(),
+            modes: state.modes.clone(),
         }
     }
 
@@ -314,13 +352,24 @@ impl Agents {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Write the allowed names, through a new file so a crash never leaves
-    /// half of one.
-    fn save(&self, allowed: &BTreeSet<String>) {
+    /// Write the allowed names and the places picked for them, through a
+    /// new file so a crash never leaves half of one.
+    fn save(&self) {
         let Some(path) = &self.file else {
             return;
         };
-        let text = json!({ "allowed": allowed }).to_string();
+        let text = {
+            let state = self.lock();
+            json!({
+                "allowed": state.allowed,
+                "modes": state
+                    .modes
+                    .iter()
+                    .map(|(name, mode)| (name.clone(), json!(mode.name())))
+                    .collect::<serde_json::Map<_, _>>(),
+            })
+            .to_string()
+        };
         let written = path
             .parent()
             .ok_or_else(|| std::io::Error::other("no folder"))

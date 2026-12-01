@@ -35,6 +35,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    background::Background,
     browser::LaunchedBrowser,
     config::HelperError,
     tabs::{TabAct, Tabs},
@@ -220,6 +221,7 @@ struct Gate {
 pub(crate) async fn start(
     browser: LaunchedBrowser,
     tabs: Arc<Tabs>,
+    background: Arc<Background>,
 ) -> Result<Bridge, HelperError> {
     let LaunchedBrowser {
         mut child,
@@ -241,7 +243,11 @@ pub(crate) async fn start(
 
     let (close, close_requested) = oneshot::channel::<()>();
     let (exited_tx, exited) = oneshot::channel();
-    tokio::spawn(Relay::new(to_pipe, watchers.clone(), tabs).run(inbox));
+    tokio::spawn(
+        Relay::new(to_pipe, watchers.clone(), tabs)
+            .with_background(background)
+            .run(inbox),
+    );
     tokio::spawn({
         let events = events.clone();
         async move {
@@ -375,6 +381,8 @@ struct Relay {
     kinds: HashMap<String, String>,
     /// The client's requests for a new tab still waiting on the browser.
     creating: HashSet<u64>,
+    /// Where Agents that work in the background open their pages.
+    background: Arc<Background>,
 }
 
 impl Relay {
@@ -397,7 +405,13 @@ impl Relay {
             tabs,
             kinds: HashMap::new(),
             creating: HashSet::new(),
+            background: Arc::new(Background::new()),
         }
+    }
+
+    fn with_background(mut self, background: Arc<Background>) -> Self {
+        self.background = background;
+        self
     }
 
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Event>) {
@@ -487,9 +501,11 @@ impl Relay {
                 (client_id, std::mem::replace(own, relay_id.into())),
             );
             if let Some(url) = new_tab {
-                // The tab the Agent asked for is its own to work in.
+                // The tab the Agent asked for is its own to work in, on
+                // screen or in a Background window.
                 self.creating.insert(relay_id);
                 self.tabs.agent_opening(relay_id, &url);
+                self.background.opening(relay_id, &mut message["params"]);
             }
         }
         let _ = self.to_pipe.send(message.to_string()).await;
@@ -672,8 +688,11 @@ impl Relay {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             // A reply: back to the client that asked, under its own id, and
             // to no one else.
-            if self.creating.remove(&id) && message.get("error").is_some() {
-                self.tabs.agent_open_failed(id);
+            if self.creating.remove(&id) {
+                if message.get("error").is_some() {
+                    self.tabs.agent_open_failed(id);
+                }
+                self.background.opened(id, &message);
             }
             let Some((asker, own)) = self.pending.remove(&id) else {
                 return;
@@ -741,6 +760,7 @@ impl Relay {
                 {
                     self.kinds.insert(target.to_owned(), kind.to_owned());
                     self.tabs.seen(info);
+                    self.background.seen(info);
                 }
                 if m == "Target.targetDestroyed"
                     && let Some(target) =
@@ -748,6 +768,7 @@ impl Relay {
                 {
                     self.kinds.remove(target);
                     self.tabs.gone(target);
+                    self.background.gone(target);
                 }
                 if m == "Target.targetInfoChanged" && cohelm_page {
                     // A tab that became one of Cohelm's pages.
@@ -1393,9 +1414,13 @@ mod pipe_tests {
     async fn messages_pass_through_the_pipe_and_strangers_are_refused() {
         use futures::SinkExt;
         let dir = tempfile::tempdir().unwrap();
-        let bridge = start(launch(&echo_browser(dir.path())).unwrap(), all_tabs())
-            .await
-            .unwrap();
+        let bridge = start(
+            launch(&echo_browser(dir.path())).unwrap(),
+            all_tabs(),
+            Arc::new(Background::new()),
+        )
+        .await
+        .unwrap();
 
         let (mut socket, _) = tokio_tungstenite::connect_async(&bridge.ws_url)
             .await
@@ -1442,9 +1467,13 @@ mod pipe_tests {
     async fn a_new_client_replaces_the_old_one() {
         use futures::{SinkExt, StreamExt};
         let dir = tempfile::tempdir().unwrap();
-        let bridge = start(launch(&echo_browser(dir.path())).unwrap(), all_tabs())
-            .await
-            .unwrap();
+        let bridge = start(
+            launch(&echo_browser(dir.path())).unwrap(),
+            all_tabs(),
+            Arc::new(Background::new()),
+        )
+        .await
+        .unwrap();
         let command = r#"{"id":5,"method":"Browser.getVersion"}"#;
 
         let (mut old, _) = tokio_tungstenite::connect_async(&bridge.ws_url)
@@ -1488,7 +1517,13 @@ mod pipe_tests {
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let command = BrowserCommand::new(program, dir.path().join("profile"));
-        let mut bridge = start(launch(&command).unwrap(), all_tabs()).await.unwrap();
+        let mut bridge = start(
+            launch(&command).unwrap(),
+            all_tabs(),
+            Arc::new(Background::new()),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(5), bridge.browser_exited())
             .await
             .expect("the bridge sees the browser exit");

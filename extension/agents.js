@@ -2,7 +2,7 @@ import { connect, copy } from "./link.js";
 
 const $ = (id) => document.getElementById(id);
 
-function row(name, tag, button) {
+function row(name, tag, ...controls) {
   const line = document.createElement("div");
   line.className = "row";
   line.dataset.agent = name;
@@ -16,7 +16,7 @@ function row(name, tag, button) {
     note.textContent = tag;
     line.append(note);
   }
-  if (button) line.append(button);
+  line.append(...controls.filter(Boolean));
   return line;
 }
 
@@ -68,10 +68,50 @@ async function showTab(tabs) {
   $("tab-actions").replaceChildren(...buttons[state]);
 }
 
+const MODES = { onScreen: "On screen", background: "Background" };
+
+// The person's pick of where an Agent works, defaulting to their setting.
+function modePicker(name, picked, fallback) {
+  const select = document.createElement("select");
+  select.className = "mode";
+  select.title = `Where ${name} works`;
+  for (const [value, label] of Object.entries(MODES)) {
+    select.append(new Option(label, value, false, value === (picked ?? fallback)));
+  }
+  select.addEventListener("change", () => send({ mode: { agent: name, mode: select.value } }));
+  return select;
+}
+
+// Bring a Background window to the front, on the Agent's tab.
+async function bringUp(page) {
+  const target = (await chrome.debugger.getTargets()).find(
+    (t) => t.id === page && t.tabId !== undefined,
+  );
+  if (!target) return;
+  const tab = await chrome.tabs.get(target.tabId);
+  await chrome.windows.update(tab.windowId, { state: "normal", focused: true });
+  await chrome.tabs.update(tab.id, { active: true });
+}
+
+function showWindows(windows) {
+  $("windows-part").hidden = windows.length === 0;
+  $("windows").replaceChildren(
+    ...windows.map((w) => {
+      const line = row(
+        w.title || w.url || "New tab",
+        [w.agent, w.doing].filter(Boolean).join(" · "),
+        action("Bring up", "", () => bringUp(w.page)),
+      );
+      line.dataset.page = w.page;
+      return line;
+    }),
+  );
+}
+
 let details = {};
 const send = connect((state) => {
   showTab(state.tabs);
-  const { asking, connected, allowed, declined } = state.agents;
+  const { asking, connected, allowed, declined, modes } = state.agents;
   $("status").hidden = true;
   $("lists").hidden = false;
   $("connect").hidden = false;
@@ -84,10 +124,12 @@ const send = connect((state) => {
       row(
         name,
         connected.includes(name) ? "connected" : "",
+        modePicker(name, modes?.[name], state.defaultMode),
         action("Disconnect", "danger", () => send({ disconnect: name })),
       ),
     ),
   );
+  showWindows(state.background ?? []);
   $("none").hidden = allowed.length > 0 || asking.length > 0;
 
   $("declined-part").hidden = declined.length === 0;

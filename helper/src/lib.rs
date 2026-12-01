@@ -4,6 +4,7 @@
 
 mod agents;
 mod backend;
+mod background;
 mod bridge;
 mod browser;
 mod config;
@@ -20,6 +21,7 @@ pub const EXTENSION_ID: &str = "dojelhkgldmdbffaafmofoilmbbacppo";
 pub use agents::Agents;
 pub use agents::{Refusal, Snapshot};
 pub use backend::DevtoolsCommand;
+pub use background::AgentMode;
 pub use browser::BrowserCommand;
 pub use config::{HelperConfig, HelperError};
 pub use layout::{Layout, Platform};
