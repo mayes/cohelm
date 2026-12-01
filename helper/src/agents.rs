@@ -301,7 +301,8 @@ impl Agents {
     }
 
     /// Drop sessions that have ended, and clients without a session that
-    /// haven't called for a while.
+    /// haven't called for a while. An Agent whose last session ended has
+    /// finished, so it goes at once.
     pub(crate) fn prune(&self, live: impl Fn(&SessionId) -> bool) {
         let mut changed = false;
         let mut state = self.lock();
@@ -309,7 +310,11 @@ impl Agents {
             let before = seen.sessions.len();
             seen.sessions.retain(|s| live(s));
             changed |= seen.sessions.len() != before;
-            let keep = !seen.sessions.is_empty() || seen.last.elapsed() < RECENT;
+            let keep = if before > 0 {
+                !seen.sessions.is_empty()
+            } else {
+                seen.last.elapsed() < RECENT
+            };
             changed |= !keep;
             keep
         });
@@ -529,8 +534,18 @@ mod tests {
             .unwrap();
         agents.prune(|_| true);
         assert_eq!(agents.snapshot().connected, ["a"]);
+        // Its session ended, so it finished, though it called just now.
         agents.prune(|_| false);
-        // No session left, but it called just now.
+        assert!(agents.snapshot().connected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clients_without_a_session_drop_off_after_a_while() {
+        let agents = Agents::load(None);
+        agents.answer("a", true);
+        agents.admit("a", None, Some(SHORT)).await.unwrap();
+        agents.prune(|_| false);
+        // No session to end, but it called just now.
         assert_eq!(agents.snapshot().connected, ["a"]);
         let mut state = agents.lock();
         let seen = state.seen.get_mut("a").unwrap();
