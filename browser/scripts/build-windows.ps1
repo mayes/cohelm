@@ -17,9 +17,16 @@ $ProgressPreference = 'SilentlyContinue'
 
 if (Test-Path $Work) { throw "$Work already exists; give a new folder" }
 # Git's own bash runs the shared scripts, not WSL's, given paths with
-# forward slashes. git.exe is in Git's cmd folder, bash.exe in its bin.
-$bash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin\bash.exe'
-if (-not (Test-Path $bash)) { throw "no Git bash at $bash" }
+# forward slashes. It's in the bin folder of Git's install, a folder or two
+# above git.exe (cmd\git.exe or mingw64\bin\git.exe).
+$bash = $null
+$dir = Split-Path (Get-Command git).Source
+while ($dir -and -not $bash) {
+    $candidate = Join-Path $dir 'bin\bash.exe'
+    if (Test-Path $candidate) { $bash = $candidate }
+    $dir = Split-Path $dir
+}
+if (-not $bash) { throw "can't find Git's bash near $((Get-Command git).Source)" }
 $checkout = (Join-Path $PSScriptRoot 'checkout-platform.sh') -replace '\\', '/'
 $apply = (Join-Path $PSScriptRoot 'apply-cohelm.sh') -replace '\\', '/'
 $bashWork = $Work -replace '\\', '/'

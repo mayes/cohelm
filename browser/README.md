@@ -50,10 +50,12 @@ The Windows script needs Inno Setup 6. Both download Node and Chrome DevTools MC
 
 ### The build machines
 
-Each is a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) for this repo with the extra label `cohelm-build`, set up for the platform build above, plus Rust (the workflow installs it with rustup) and, on Windows, Inno Setup 6.
+Each is a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) for this repo with the extra label `cohelm-build`, set up for the platform build above, plus `rustup`, the GitHub CLI (`gh`) and, on Windows, Inno Setup 6. The workflow checks for `gh` and installs the stable Rust toolchain before it starts building.
 
-- The smoke test opens Cohelm's windows on the machine's screen, so the runner runs as a signed-in person: on a Mac as its own launch agent (`svc.sh install` does this) or `run.sh`.
-- On Windows, the smoke test installs Cohelm for the runner's account and removes it afterwards. It stops if Cohelm is already installed for that account, so it never touches one someone uses.
+- Give the runner a user account of its own on the machine, not anyone's everyday account.
+- The smoke test opens Cohelm's windows on the screen, so that account is signed in and the runner runs in it: on a Mac with `run.sh` or as its launch agent (`svc.sh install`), on Windows with `run.cmd`, not as a Windows service.
+- On Windows, the smoke test installs Cohelm for the runner's account and removes it afterwards. It stops if Cohelm is already installed for that account.
+- The job's token reaches only the step that adds the download to the draft, not the hours of build steps that run outside code.
 - This repo is public, and a pull request from a fork could ask for a self-hosted runner. Under Settings, Actions, keep **Require approval for all external contributors** on, and keep the runners offline except while a release builds.
 
 ### Steps

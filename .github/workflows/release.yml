@@ -43,10 +43,17 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version
         shell: bash
+        env:
+          MACOS: ${{ inputs.macos }}
+          WINDOWS: ${{ inputs.windows }}
         run: |
           fail() { echo "::error::$*"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "start the release from main, not $GITHUB_REF"
+          [ "$MACOS" = true ] || [ "$WINDOWS" = true ] || fail "tick Mac, Windows or both"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
             || fail "$VERSION isn't a version like 0.1.0"
           helper=$(sed -n 's/^version = "\(.*\)"$/\1/p' helper/Cargo.toml | head -n 1)
@@ -108,9 +115,17 @@ jobs:
     timeout-minutes: 1380
     permissions:
       contents: write
+    # The job's token reaches only the last step. The build runs outside
+    # code for hours: the platform repo's scripts and Chromium's own.
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          persist-credentials: false
+      - name: Check the machine has what the release needs
+        shell: bash
+        run: |
+          gh --version
+          rustup toolchain install stable --profile minimal
       - name: Build the browser
         id: browser
         shell: bash
@@ -118,7 +133,7 @@ jobs:
           app=$(browser/scripts/build-macos.sh "$RUNNER_TEMP/uc-macos" | tail -n 1)
           echo "app=$app" >> "$GITHUB_OUTPUT"
       - name: Build the Helper
-        run: cargo build --locked --release
+        run: cargo +stable build --locked --release
         working-directory: helper
       - name: Package
         id: package
@@ -130,7 +145,7 @@ jobs:
           hdiutil verify "$dmg"
           echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
       - name: Smoke test
-        run: cargo test --locked --release --test packaged
+        run: cargo +stable test --locked --release --test packaged
         working-directory: helper
         env:
           COHELM_PACKAGED_HELPER: ${{ runner.temp }}/dist/Cohelm.app/Contents/MacOS/Cohelm
@@ -156,7 +171,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          persist-credentials: false
+      - name: Check the machine has what the release needs
+        shell: pwsh
+        run: |
+          gh --version
+          if ($LASTEXITCODE -ne 0) { throw 'gh is missing' }
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup couldn't install Rust" }
       - name: Build the browser
         id: browser
         shell: pwsh
@@ -164,7 +187,7 @@ jobs:
           $browser = & browser/scripts/build-windows.ps1 -Work "$env:RUNNER_TEMP\uc" | Select-Object -Last 1
           "browser=$browser" >> $env:GITHUB_OUTPUT
       - name: Build the Helper
-        run: cargo build --locked --release
+        run: cargo +stable build --locked --release
         working-directory: helper
       - name: Package and install
         shell: pwsh
@@ -179,13 +202,16 @@ jobs:
           }
           $setup = & browser/packaging/package-windows.ps1 -Browser $env:BROWSER_DIR -Helper helper/target/release/cohelm-helper.exe -Version $env:VERSION -Out "$env:RUNNER_TEMP\dist" | Select-Object -Last 1
           "SETUP=$setup" >> $env:GITHUB_ENV
-          Start-Process -Wait -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # From here, the cleanup step removes what this job installed.
+          "COHELM_TEST_INSTALL=1" >> $env:GITHUB_ENV
+          $install = Start-Process -Wait -PassThru -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($install.ExitCode -ne 0) { throw "the installer failed with exit code $($install.ExitCode)" }
           "COHELM_PACKAGED_HELPER=$installed\Cohelm.exe" >> $env:GITHUB_ENV
       - name: Smoke test
-        run: cargo test --locked --release --test packaged
+        run: cargo +stable test --locked --release --test packaged
         working-directory: helper
       - name: Remove the test install
-        if: always() && env.COHELM_PACKAGED_HELPER != ''
+        if: always() && env.COHELM_TEST_INSTALL == '1'
         shell: pwsh
         run: |
           $uninstall = Join-Path $env:LOCALAPPDATA 'Programs\Cohelm\unins000.exe'
