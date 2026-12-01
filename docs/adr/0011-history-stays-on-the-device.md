@@ -6,7 +6,7 @@ It's a JSON Lines file in the browser profile (`Cohelm History.jsonl`), beside t
 
 The person opens it from the Agents list. The History page asks the Helper for it over the private pipe, as Cohelm's other pages do (ADR 0007), and gets the newest 200, newest first. "Clear history" asks once more, then empties the list and the file.
 
-To name the site of a step that didn't look at its page for the Pause, the Helper asks Chrome DevTools MCP for `list_pages` first. That's one more quick call for steps such as `take_snapshot`.
+To name the site of a step that didn't look at its page for the Pause, the Helper asks Chrome DevTools MCP for `list_pages` first. That's one more quick call for steps such as `take_snapshot`; a new page needs none, since its address is in the call.
 
 ## Considered options
 
@@ -19,3 +19,5 @@ To name the site of a step that didn't look at its page for the Pause, the Helpe
 - Steps from every Agent go in one history; the person can't clear one Agent's alone yet.
 - The time is the computer's clock, shown in the person's own format.
 - A step that Cohelm turned away before it reached the browser, such as opening a browser settings page, is kept as blocked, with no site.
+- Calls from a client the person hasn't allowed, or is still being asked about, aren't kept: such a client could fill the history with noise and push out real entries.
+- A Cohelm tab the person takes to a website stops getting anything from the Helper, the history included, and what that site sends over the pipe is ignored.

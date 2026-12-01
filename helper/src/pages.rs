@@ -205,6 +205,13 @@ impl Pages {
                     self.found(target).await;
                 } else if method == "Target.targetCreated" && background(info) {
                     self.mark_afresh().await;
+                } else if let Some(target) = info["targetId"].as_str()
+                    && info["type"] == "page"
+                    && (self.attached.contains_key(target) || self.prompts.contains_key(target))
+                {
+                    // The person took a Cohelm tab to a website: what Cohelm
+                    // gives its own pages isn't for that site.
+                    self.left(target).await;
                 }
             }
             "Target.targetDestroyed" => {
@@ -231,7 +238,10 @@ impl Pages {
                 let said = event["params"]["payload"]
                     .as_str()
                     .and_then(|p| serde_json::from_str::<Value>(p).ok());
-                if let (Some(target), Some(said)) = (target, said) {
+                let context = event["params"]["executionContextId"].clone();
+                if let (Some(target), Some(said)) = (target, said)
+                    && self.still_ours(session, context).await
+                {
                     self.on_answer(&target, &said).await;
                 }
             }
@@ -277,6 +287,35 @@ impl Pages {
             return Err(e);
         }
         Ok(session)
+    }
+
+    /// A Cohelm page has gone to another address: stop talking to it.
+    async fn left(&mut self, target: &str) {
+        if let Some(session) = self.attached.get(target) {
+            let _ = self
+                .browser
+                .ask("Target.detachFromTarget", json!({ "sessionId": session }))
+                .await;
+        }
+        self.closed(target).await;
+    }
+
+    /// Whether the document that called the binding, in `context`, is still
+    /// one of Cohelm's pages. The binding lasts across navigations, so a
+    /// site in a Cohelm tab could call it before the Helper hears it left.
+    async fn still_ours(&self, session: &str, context: Value) -> bool {
+        self.browser
+            .ask_in(
+                session,
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("location.href.startsWith({:?})", page_prefix()),
+                    "contextId": context,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .is_ok_and(|r| r["result"]["value"] == true)
     }
 
     async fn history_changed(&self) {
@@ -594,7 +633,9 @@ impl Pages {
                 "Runtime.evaluate",
                 json!({
                     "expression": format!(
-                        "globalThis.cohelmReceive && globalThis.cohelmReceive({state})"
+                        "location.href.startsWith({prefix:?}) && globalThis.cohelmReceive \
+                         && globalThis.cohelmReceive({state})",
+                        prefix = page_prefix(),
                     ),
                 }),
             )

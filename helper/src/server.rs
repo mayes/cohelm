@@ -87,8 +87,11 @@ struct Seen {
     url: Option<String>,
     /// Cohelm or the person kept the step from running.
     blocked: bool,
-    /// A new page opened in a Background window.
+    /// A new page opened, or was to open, in a Background window.
     in_background: bool,
+    /// The step was refused as one on the browser's own pages, which have
+    /// no site.
+    own_page: bool,
 }
 
 impl Seen {
@@ -229,15 +232,15 @@ impl Helper {
             Ok(_) => Outcome::Done,
             Err(_) => Outcome::Failed,
         };
-        let url = asked_for.or(seen.url.clone());
-        let place = self.place(name, url.as_deref(), seen.in_background);
-        self.history.action(
-            name,
-            &tool,
-            url.as_deref().and_then(pauses::site).as_deref(),
-            place,
-            outcome,
-        );
+        // The site the step went to, or was on; the place it was in.
+        let site = asked_for
+            .or(seen.url.clone())
+            .filter(|_| !seen.own_page)
+            .as_deref()
+            .and_then(pauses::site);
+        let place = self.place(name, seen.url.as_deref(), seen.in_background);
+        self.history
+            .action(name, &tool, site.as_deref(), place, outcome);
         response
     }
 
@@ -248,12 +251,13 @@ impl Helper {
             .site
             .clone()
             .or_else(|| seen.url.as_deref().and_then(pauses::site));
-        let place = self.place(name, seen.url.as_deref(), false);
+        let place = self.place(name, seen.url.as_deref(), seen.in_background);
         self.history
             .pause(name, &says, site.as_deref(), place, answer);
     }
 
-    /// Whether a step at `url` was in one of the Agent's Background windows.
+    /// Whether a step on the page at `url` was in one of the Agent's
+    /// Background windows, or opened one.
     fn place(&self, name: &str, url: Option<&str>, in_background: bool) -> Place {
         if in_background || url.is_some_and(|u| self.background.has_window_at(name, u)) {
             Place::Background
@@ -271,15 +275,20 @@ impl Helper {
         seen: &mut Seen,
     ) -> Result<CallToolResponse, McpError> {
         if let Some(reason) = refused(&request) {
+            seen.own_page = true;
             return Ok(seen.blocked(refusal(reason)));
         }
+        // Where a new page would open, as the Agent works when it asks.
+        let opens_in = (request.name == "new_page")
+            .then(|| self.agents.mode_picked(name).unwrap_or(self.agent_mode));
+        seen.in_background = opens_in == Some(AgentMode::Background);
         // A risky step waits at a Pause until the person allows it.
         let page = match self.look(&request).await {
             Ok(page) => page,
             Err(reason) => return Ok(seen.blocked(refusal(reason))),
         };
         seen.url = page.url.clone();
-        if seen.url.is_none() && request.name != "list_pages" {
+        if seen.url.is_none() && request.name != "list_pages" && opens_in.is_none() {
             // Only for the history: which site the step is on.
             seen.url = self.site_page(page_id_of(&request)).await.url;
         }
@@ -335,14 +344,12 @@ impl Helper {
         }
         // A new page opens where its Agent works. One opens at a time, held
         // only while it opens, after any Pause.
-        let _opening = if request.name == "new_page" {
+        let _opening = if opens_in.is_some() {
             let one_at_a_time = self.opening.clone().lock_owned().await;
-            let mode = self.agents.mode_picked(name).unwrap_or(self.agent_mode);
-            seen.in_background = mode == AgentMode::Background;
-            Some(self.background.open_next_page(
-                (mode == AgentMode::Background).then_some(name),
-                one_at_a_time,
-            ))
+            Some(
+                self.background
+                    .open_next_page(seen.in_background.then_some(name), one_at_a_time),
+            )
         } else {
             None
         };
@@ -507,13 +514,15 @@ impl Control {
 
     /// Keep the connected list to sessions that are still open.
     async fn prune(&self) {
-        let mut live = std::collections::HashSet::new();
+        let mut ended = HashSet::new();
         for session in self.agents.sessions() {
-            if self.sessions.has_session(&session).await.unwrap_or(false) {
-                live.insert(session);
+            if !self.sessions.has_session(&session).await.unwrap_or(false) {
+                ended.insert(session);
             }
         }
-        self.agents.prune(|s| live.contains(s));
+        // Only sessions found ended: one that began while this looked is
+        // live.
+        self.agents.prune(|s| !ended.contains(s));
     }
 }
 
@@ -707,6 +716,32 @@ impl BrowserProbe {
         else {
             return Ok(None);
         };
+        let target = target.to_owned();
+        self.run_when_loaded(&target, &prefix, script).await
+    }
+
+    /// Run `script` in the first page whose address contains `part`, as
+    /// that page's own script would. For tests; None when no such page is
+    /// open or it hasn't loaded yet.
+    pub async fn run_in_page(
+        &self,
+        part: &str,
+        script: &str,
+    ) -> Result<Option<serde_json::Value>, HelperError> {
+        let Some(target) = self.page_target(part).await? else {
+            return Ok(None);
+        };
+        self.run_when_loaded(&target, "", script).await
+    }
+
+    /// Run `script` in `target` once its document is at an address starting
+    /// with `prefix` and has loaded.
+    async fn run_when_loaded(
+        &self,
+        target: &str,
+        prefix: &str,
+        script: &str,
+    ) -> Result<Option<serde_json::Value>, HelperError> {
         let session = self.browser.attach(target).await?;
         // The target can carry the page's address while the document is
         // still the blank one it starts with, without the extension's APIs.

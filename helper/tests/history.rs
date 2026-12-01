@@ -163,6 +163,53 @@ async fn steps_and_pause_answers_are_kept_and_the_person_can_clear_them() {
     let file = profile.path().join("Cohelm History.jsonl");
     assert_eq!(std::fs::read_to_string(file).unwrap_or_default(), "");
 
+    // The person takes the History tab to a website: the site gets
+    // nothing, and can't clear the history.
+    shown_in_history_page(
+        &helper,
+        "the way out",
+        &format!("location.href = '{site}/sign-in?left-cohelm'; return true;"),
+    )
+    .await;
+    let probe = helper.probe();
+    let mut listening = false;
+    for _ in 0..100 {
+        let set = probe
+            .run_in_page(
+                "left-cohelm",
+                "(() => { globalThis.got = []; \
+                 globalThis.cohelmReceive = (s) => globalThis.got.push(s); return true; })()",
+            )
+            .await
+            .ok()
+            .flatten();
+        if set.is_some() {
+            listening = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listening, "the site loaded in the History tab");
+    call(&agent, "list_pages", json!({})).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let got = probe
+        .run_in_page("left-cohelm", "globalThis.got.length")
+        .await
+        .unwrap();
+    assert_eq!(got, Some(json!(0)), "the site got Cohelm's lists");
+    probe
+        .run_in_page(
+            "left-cohelm",
+            "globalThis.cohelmSend && globalThis.cohelmSend('{\"clearHistory\":true}'), true",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !helper.history().entries().is_empty(),
+        "the site cleared the history"
+    );
+
     agent.cancel().await.unwrap();
     helper.stop().await;
 }
