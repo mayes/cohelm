@@ -216,6 +216,14 @@ impl Background {
             .collect()
     }
 
+    /// Whether `agent` has a Background window at `url`.
+    pub fn has_window_at(&self, agent: &str, url: &str) -> bool {
+        self.lock()
+            .windows
+            .values()
+            .any(|w| w.agent == agent && w.url == url)
+    }
+
     /// Each Background window's page, with its Agent.
     pub fn windows(&self) -> Vec<(String, String)> {
         self.lock()

@@ -60,6 +60,7 @@ pub(crate) async fn run(
         worker: None,
         marked: None,
         mark_tries: 0,
+        reading_history: HashSet::new(),
     };
     let mut events = browser.watch();
     let mut changed = control.agents.watch();
@@ -67,6 +68,7 @@ pub(crate) async fn run(
     let mut paused = control.pauses.watch();
     let mut tabs_changed = control.tabs.watch();
     let mut windows_changed = control.background.watch();
+    let mut history_changed = control.history.watch();
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
         tokio::select! {
@@ -102,6 +104,12 @@ pub(crate) async fn run(
                 pages.mark_afresh().await;
                 pages.push_all().await;
             }
+            seen = history_changed.changed() => {
+                if seen.is_err() {
+                    return;
+                }
+                pages.history_changed().await;
+            }
             seen = windows_changed.changed() => {
                 if seen.is_err() {
                     return;
@@ -136,6 +144,8 @@ struct Pages {
     /// What the toolbar button shows now: whether an update is out, and the
     /// pages it marks as an Agent's.
     marked: Option<(bool, Vec<String>)>,
+    /// Cohelm pages showing the history, which get it with each push.
+    reading_history: HashSet<String>,
     /// How many times in a row the button couldn't show what's wanted. The
     /// Helper stops asking after MAX_TRIES, until something changes.
     mark_tries: u32,
@@ -269,8 +279,15 @@ impl Pages {
         Ok(session)
     }
 
+    async fn history_changed(&self) {
+        for target in &self.reading_history {
+            self.push(target).await;
+        }
+    }
+
     async fn closed(&mut self, target: &str) {
         self.attached.remove(target);
+        self.reading_history.remove(target);
         self.failed.remove(target);
         // Closing the prompt without answering declines, for now: the Agent
         // is refused until Cohelm restarts or the person allows it from the
@@ -492,7 +509,12 @@ impl Pages {
     async fn on_answer(&mut self, target: &str, said: &Value) {
         let agents = self.control.agents.clone();
         if said["hello"] == true {
+            if said["history"] == true {
+                self.reading_history.insert(target.to_owned());
+            }
             self.push(target).await;
+        } else if said["clearHistory"] == true {
+            self.control.history.clear();
         } else if let Some(allow) = said["allow"].as_bool() {
             // A prompt answers for the one thing it asks about.
             if let Some(prompt) = self.prompts.remove(target) {
@@ -551,7 +573,7 @@ impl Pages {
             ),
             None => (None, None),
         };
-        let state = json!({
+        let mut state = json!({
             "asking": asking,
             "pause": pause,
             "update": update,
@@ -562,6 +584,9 @@ impl Pages {
             "defaultMode": self.control.agent_mode.name(),
             "connect": connection_details(&self.mcp_url),
         });
+        if self.reading_history.contains(target) {
+            state["history"] = self.control.history.to_json();
+        }
         let _ = self
             .browser
             .ask_in(

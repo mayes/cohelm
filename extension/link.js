@@ -3,8 +3,11 @@
 // answer through, and calls cohelmReceive with the newest lists. Nothing
 // else on the computer can reach the page this way.
 
-/** Call render(state) with each state the Helper sends; returns send(message). */
-export function connect(render, { onMissing } = {}) {
+/**
+ * Call render(state) with each state the Helper sends; returns send(message).
+ * `hello` adds to the first message, such as asking for the history.
+ */
+export function connect(render, { onMissing, hello = {} } = {}) {
   globalThis.cohelmReceive = render;
   const send = (message) => {
     if (typeof globalThis.cohelmSend === "function") {
@@ -13,10 +16,10 @@ export function connect(render, { onMissing } = {}) {
   };
   const started = Date.now();
   let warned = false;
-  const hello = setInterval(() => {
+  const waiting = setInterval(() => {
     if (typeof globalThis.cohelmSend === "function") {
-      clearInterval(hello);
-      send({ hello: true });
+      clearInterval(waiting);
+      send({ ...hello, hello: true });
     } else if (!warned && Date.now() - started > 3000) {
       warned = true;
       onMissing?.();

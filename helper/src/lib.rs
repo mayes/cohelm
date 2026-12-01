@@ -8,6 +8,7 @@ mod background;
 mod bridge;
 mod browser;
 mod config;
+mod history;
 mod layout;
 mod pages;
 mod pauses;
@@ -24,6 +25,7 @@ pub use backend::DevtoolsCommand;
 pub use background::AgentMode;
 pub use browser::BrowserCommand;
 pub use config::{HelperConfig, HelperError};
+pub use history::{History, Outcome, Place};
 pub use layout::{Layout, Platform};
 pub use pauses::{
     Answer, Kind, Need, PAUSE_WAIT, Page, Pauses, Step, Verdict, Waiting, classify, need,

@@ -28,6 +28,10 @@ _Avoid_: sidebar, chat window
 The hold Cohelm puts on a **Risky step** until the person allows or blocks it.
 _Avoid_: approval prompt, confirmation
 
+**History**:
+What each **Agent** did and how the person answered each **Pause**, kept on this computer only, for the person to read and clear.
+_Avoid_: log, audit trail
+
 **Background window**:
 A minimized Cohelm window on the person's same sessions where an **Agent** works out of sight until the person brings it up. Each **Agent** works on screen or in Background windows, as the person picks for it; a setting holds the default.
 _Avoid_: headless browser, hidden tab

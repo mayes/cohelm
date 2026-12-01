@@ -18,6 +18,9 @@ pub struct HelperConfig {
     /// Where the Agents the person allowed are kept. By default a file in
     /// the browser profile, so they go with it.
     pub agents_file: Option<PathBuf>,
+    /// Where the history of Agent steps and Pauses is kept, on this
+    /// computer only. By default a file in the browser profile.
+    pub history_file: Option<PathBuf>,
     /// How long a new Agent's call is held while the person decides.
     pub approval_wait: Duration,
     /// How long a Pause waits for the person before it counts as blocked.
@@ -60,6 +63,7 @@ impl HelperConfig {
         Self {
             listen,
             agents_file: Some(browser.profile_dir.join("Cohelm Agents.json")),
+            history_file: Some(browser.profile_dir.join("Cohelm History.jsonl")),
             browser,
             devtools: DevtoolsCommand::default(),
             approval_wait: Duration::from_secs(60),

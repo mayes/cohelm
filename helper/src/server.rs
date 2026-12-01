@@ -30,11 +30,13 @@ use crate::{
     background::{AgentMode, Background},
     bridge, browser,
     config::{HelperConfig, HelperError},
+    history::{History, Outcome, Place},
     pages,
     pauses::{self, Answer, Need, Page, Pauses, Step, Verdict},
     tabs::{self, TabAct, TabState, Tabs},
     updates::{self, Update},
 };
+use serde_json::Value;
 use tokio::sync::watch;
 
 /// How often the Agent is told it's still waiting at a Pause.
@@ -78,6 +80,33 @@ fn refusal(text: impl Into<String>) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(text.into())]).into()
 }
 
+/// What the Helper learned of a step while it ran, for the history.
+#[derive(Default)]
+struct Seen {
+    /// The page's address, when the step looked at it.
+    url: Option<String>,
+    /// Cohelm or the person kept the step from running.
+    blocked: bool,
+    /// A new page opened in a Background window.
+    in_background: bool,
+}
+
+impl Seen {
+    fn blocked(&mut self, response: CallToolResponse) -> CallToolResponse {
+        self.blocked = true;
+        response
+    }
+}
+
+/// The pageId a tool call names, if any.
+fn page_id_of(request: &CallToolRequestParams) -> Option<Value> {
+    request
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("pageId"))
+        .cloned()
+}
+
 /// The name the Helper gives Agents, and checks for when a second Cohelm
 /// finds its port taken.
 pub const SERVER_NAME: &str = "cohelm";
@@ -103,6 +132,7 @@ struct Helper {
     agent_mode: AgentMode,
     /// One new page opens at a time, so each opens where its Agent works.
     opening: Arc<tokio::sync::Mutex<()>>,
+    history: Arc<History>,
 }
 
 impl ServerHandler for Helper {
@@ -173,24 +203,89 @@ impl ServerHandler for Helper {
 }
 
 impl Helper {
-    /// Run a tool call from an allowed Agent, through a Pause if it's risky.
+    /// Run a tool call from an allowed Agent, through a Pause if it's risky,
+    /// and keep it in the history.
     async fn run_tool(
         &self,
         request: CallToolRequestParams,
         name: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let tool = request.name.to_string();
+        let asked_for = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("url"))
+            .and_then(Value::as_str)
+            .filter(|_| tool == "new_page" || tool == "navigate_page")
+            .map(str::to_owned);
+        let mut seen = Seen::default();
+        let response = self.run_step(request, name, context, &mut seen).await;
+        let outcome = match &response {
+            _ if seen.blocked => Outcome::Blocked,
+            Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => {
+                Outcome::Failed
+            }
+            Ok(_) => Outcome::Done,
+            Err(_) => Outcome::Failed,
+        };
+        let url = asked_for.or(seen.url.clone());
+        let place = self.place(name, url.as_deref(), seen.in_background);
+        self.history.action(
+            name,
+            &tool,
+            url.as_deref().and_then(pauses::site).as_deref(),
+            place,
+            outcome,
+        );
+        response
+    }
+
+    /// Keep the person's answer to a Pause in the history.
+    fn paused(&self, name: &str, step: &Step, seen: &Seen, answer: &str) {
+        let says = format!("{name} wants to {}.", step.describe());
+        let site = step
+            .site
+            .clone()
+            .or_else(|| seen.url.as_deref().and_then(pauses::site));
+        let place = self.place(name, seen.url.as_deref(), false);
+        self.history
+            .pause(name, &says, site.as_deref(), place, answer);
+    }
+
+    /// Whether a step at `url` was in one of the Agent's Background windows.
+    fn place(&self, name: &str, url: Option<&str>, in_background: bool) -> Place {
+        if in_background || url.is_some_and(|u| self.background.has_window_at(name, u)) {
+            Place::Background
+        } else {
+            Place::Tab
+        }
+    }
+
+    /// Run a tool call's step, through a Pause if it's risky.
+    async fn run_step(
+        &self,
+        request: CallToolRequestParams,
+        name: &str,
+        context: &RequestContext<RoleServer>,
+        seen: &mut Seen,
+    ) -> Result<CallToolResponse, McpError> {
         if let Some(reason) = refused(&request) {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
+            return Ok(seen.blocked(refusal(reason)));
         }
         // A risky step waits at a Pause until the person allows it.
         let page = match self.look(&request).await {
             Ok(page) => page,
-            Err(reason) => return Ok(refusal(reason)),
+            Err(reason) => return Ok(seen.blocked(refusal(reason))),
         };
+        seen.url = page.url.clone();
+        if seen.url.is_none() && request.name != "list_pages" {
+            // Only for the history: which site the step is on.
+            seen.url = self.site_page(page_id_of(&request)).await.url;
+        }
         match pauses::classify(&request, &page) {
             Verdict::Go => {}
-            Verdict::Refuse(reason) => return Ok(refusal(reason)),
+            Verdict::Refuse(reason) => return Ok(seen.blocked(refusal(reason))),
             Verdict::Pause(step) => {
                 let _telling = tell_waiting(context, &step);
                 // An Agent that cancels the call, or is disconnected, takes
@@ -198,9 +293,13 @@ impl Helper {
                 let answer = tokio::select! {
                     answer = self.pauses.hold(name, step.clone(), self.pause_wait) => answer,
                     () = context.ct.cancelled() => {
-                        return Ok(refusal("The call was cancelled, so this step was blocked."));
+                        self.paused(name, &step, seen, "cancelled");
+                        return Ok(seen.blocked(refusal(
+                            "The call was cancelled, so this step was blocked.",
+                        )));
                     }
                 };
+                self.paused(name, &step, seen, answer.name());
                 let refused = match answer {
                     Answer::Allowed => None,
                     Answer::Blocked => Some(format!(
@@ -224,13 +323,13 @@ impl Helper {
                     )),
                 };
                 if let Some(refused) = refused {
-                    return Ok(refusal(refused));
+                    return Ok(seen.blocked(refusal(refused)));
                 }
                 // Disconnected while the step waited: it doesn't run.
                 if !self.agents.is_allowed(name) {
-                    return Ok(refusal(
+                    return Ok(seen.blocked(refusal(
                         "The person disconnected you, so this step was blocked.".to_owned(),
-                    ));
+                    )));
                 }
             }
         }
@@ -239,6 +338,7 @@ impl Helper {
         let _opening = if request.name == "new_page" {
             let one_at_a_time = self.opening.clone().lock_owned().await;
             let mode = self.agents.mode_picked(name).unwrap_or(self.agent_mode);
+            seen.in_background = mode == AgentMode::Background;
             Some(self.background.open_next_page(
                 (mode == AgentMode::Background).then_some(name),
                 one_at_a_time,
@@ -252,29 +352,29 @@ impl Helper {
             .map_err(|e| McpError::internal_error(e.to_string(), None))
     }
 
+    /// The page with `page_id`, or the selected one, as `list_pages` shows
+    /// it: enough to name its site.
+    async fn site_page(&self, page_id: Option<Value>) -> Page {
+        let pages = self
+            .backend
+            .call_tool(CallToolRequestParams::new("list_pages"))
+            .await
+            .ok()
+            .and_then(|result| result.structured_content);
+        let id = page_id.as_ref().and_then(Value::as_i64);
+        pages.map_or_else(Page::default, |pages| Page::from_pages(&pages, id))
+    }
+
     /// Read what the Pause needs of the page a step is for. A step that
     /// touches an element gets a fresh snapshot of that page, which Chrome
     /// DevTools MCP then uses to find the element, so the step acts on
     /// what the person is asked about.
     async fn look(&self, request: &CallToolRequestParams) -> Result<Page, String> {
-        let page_id = request
-            .arguments
-            .as_ref()
-            .and_then(|args| args.get("pageId"))
-            .cloned();
+        let page_id = page_id_of(request);
         match pauses::need(request) {
             Need::Nothing => Ok(Page::default()),
-            Need::Site => {
-                // Only to name the site, so a failed look still pauses.
-                let pages = self
-                    .backend
-                    .call_tool(CallToolRequestParams::new("list_pages"))
-                    .await
-                    .ok()
-                    .and_then(|result| result.structured_content);
-                let id = page_id.as_ref().and_then(serde_json::Value::as_i64);
-                Ok(pages.map_or_else(Page::default, |pages| Page::from_pages(&pages, id)))
-            }
+            // Only to name the site, so a failed look still pauses.
+            Need::Site => Ok(self.site_page(page_id).await),
             Need::Snapshot => {
                 let cant = "Cohelm couldn't read the page to check this step, so it didn't run";
                 let mut args = serde_json::Map::new();
@@ -389,6 +489,8 @@ pub(crate) struct Control {
     pub background: Arc<Background>,
     /// Where an Agent works until the person picks for it.
     pub agent_mode: AgentMode,
+    /// What Agents did and how the person answered each Pause.
+    pub history: Arc<History>,
 }
 
 impl Control {
@@ -449,6 +551,12 @@ impl RunningHelper {
     /// it.
     pub fn agent_working_in(&self, page: &str) -> bool {
         self.control.tabs.working_in(page)
+    }
+
+    /// What Agents did and how the person answered each Pause, as Cohelm
+    /// keeps it on this computer.
+    pub fn history(&self) -> &History {
+        &self.control.history
     }
 
     /// The Background windows open now, as Cohelm's Agents list shows them:
@@ -571,7 +679,8 @@ impl BrowserProbe {
 
     /// Run `script` in the open Cohelm page whose address ends with `page`,
     /// as the person would act there, and return what it gives back. For
-    /// tests of Cohelm's pages; None when no such page is open.
+    /// tests of Cohelm's pages; None when no such page is open or it
+    /// hasn't loaded yet.
     pub async fn run_in_cohelm_page(
         &self,
         page: &str,
@@ -599,14 +708,33 @@ impl BrowserProbe {
             return Ok(None);
         };
         let session = self.browser.attach(target).await?;
-        let result = self
+        // The target can carry the page's address while the document is
+        // still the blank one it starts with, without the extension's APIs.
+        let ready = self
             .browser
             .ask_in(
                 &session,
                 "Runtime.evaluate",
-                serde_json::json!({ "expression": script, "awaitPromise": true, "returnByValue": true }),
+                serde_json::json!({
+                    "expression": format!(
+                        "location.href.startsWith({prefix:?}) && document.readyState === 'complete'"
+                    ),
+                    "returnByValue": true,
+                }),
             )
-            .await;
+            .await
+            .is_ok_and(|r| r["result"]["value"] == true);
+        let result = if ready {
+            self.browser
+                .ask_in(
+                    &session,
+                    "Runtime.evaluate",
+                    serde_json::json!({ "expression": script, "awaitPromise": true, "returnByValue": true }),
+                )
+                .await
+        } else {
+            Ok(serde_json::Value::Null)
+        };
         let _ = self
             .browser
             .ask(
@@ -615,6 +743,9 @@ impl BrowserProbe {
             )
             .await;
         let result = result?;
+        if !ready {
+            return Ok(None);
+        }
         if let Some(thrown) = result.get("exceptionDetails") {
             return Err(HelperError::BrowserUnreachable(format!(
                 "the page threw: {thrown}"
@@ -731,6 +862,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         tabs: tabs.clone(),
         background: background.clone(),
         agent_mode: config.agent_mode,
+        history: Arc::new(History::load(config.history_file.clone())),
     };
     if let Some(check) = config.updates.clone() {
         tokio::spawn(updates::run(
@@ -750,6 +882,7 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
         background,
         agent_mode: config.agent_mode,
         opening: Arc::default(),
+        history: control.history.clone(),
     };
     tokio::spawn(close_background_windows(
         browser.clone(),

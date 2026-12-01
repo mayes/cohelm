@@ -154,6 +154,12 @@ const send = connect((state) => {
   },
 });
 
+// Open the history in a tab of its own, not in the toolbar popup.
+$("history").addEventListener("click", (event) => {
+  event.preventDefault();
+  chrome.tabs.create({ url: chrome.runtime.getURL("history.html") });
+});
+
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", () => copy(details[button.dataset.copy] ?? "", button));
 }

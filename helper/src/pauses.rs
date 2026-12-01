@@ -449,7 +449,7 @@ impl Page {
 }
 
 /// The site a person knows a page by: its host.
-fn site(url: &str) -> Option<String> {
+pub fn site(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let host = rest.split(['/', '?', '#', '\\']).next()?;
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -915,6 +915,19 @@ pub enum Answer {
     /// This Agent already has a step waiting, and the person answers one
     /// at a time.
     Busy,
+}
+
+impl Answer {
+    /// How the history names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Blocked => "blocked",
+            Self::TimedOut => "timed out",
+            Self::CantAsk => "couldn't ask",
+            Self::Busy => "another step was waiting",
+        }
+    }
 }
 
 /// A Pause waiting for the person.
