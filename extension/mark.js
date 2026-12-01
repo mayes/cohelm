@@ -16,14 +16,18 @@ async function tabsOf(pages) {
   );
 }
 
+// The tabs this context last marked "AI". Chrome clears a tab's own mark on
+// each page the tab loads, so the worker puts it back (see markAgain).
+let agentTabs = new Set();
+
 // Called by the Helper. Returns true once the button shows what it asked;
 // false while a page isn't in a tab yet, so the Helper asks again. Every tab
-// is set each time, so nothing rests on what this worker remembers: it may
-// have restarted since the last call.
+// is set each time, so a restarted worker starts right on the next call.
 export const mark = async ({ update, working }) => {
   await chrome.action.setBadgeText({ text: update ? "1" : "" });
   const marked = await tabsOf(working);
   const allFound = marked.size === new Set(working).size;
+  agentTabs = marked;
   for (const { id } of await chrome.tabs.query({})) {
     // null puts a tab back on the button every tab shows.
     const text = marked.has(id) ? AGENT_MARK : null;
@@ -32,3 +36,9 @@ export const mark = async ({ update, working }) => {
   return allFound;
 };
 
+// Put "AI" back on a tab an Agent works in, after the tab loads a page.
+export const markAgain = async (tabId) => {
+  if (agentTabs.has(tabId)) {
+    await chrome.action.setBadgeText({ tabId, text: AGENT_MARK }).catch(() => {});
+  }
+};

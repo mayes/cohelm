@@ -144,6 +144,21 @@ async fn agents_see_only_the_tabs_the_person_shares_until_they_take_over() {
     probe.open_cohelm_page("agents.html").await.unwrap();
     mark_becomes(&probe, &page, "AI").await;
 
+    // The mark stays on as the Agent takes the tab to another page, though
+    // Chrome clears a tab's own mark on each page it loads.
+    let page_id: u64 = shown
+        .lines()
+        .find(|l| l.contains("/sign-in"))
+        .and_then(|l| l.split(':').next()?.trim().parse().ok())
+        .expect("the shared tab has an id");
+    call(
+        &agent,
+        "navigate_page",
+        json!({ "pageId": page_id, "type": "url", "url": format!("{site}/sign-in?again") }),
+    )
+    .await;
+    mark_becomes(&probe, &page, "AI").await;
+
     // The person takes over: the tab leaves the Agent's list, the Agent hears
     // why, and the mark clears.
     helper.act_on_tab(TabAct::TakeOver, &page).await.unwrap();

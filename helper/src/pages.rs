@@ -434,11 +434,14 @@ impl Pages {
             "globalThis.cohelmMark?.({}) ?? false",
             json!({ "update": wanted.0, "working": wanted.1 })
         );
-        // The worker can be stopped between events; any of Cohelm's open
-        // pages can set the button too.
-        if self.in_worker(&expression).await || self.in_any_cohelm_page(&expression).await {
+        // Only the worker puts "AI" back after a tab loads a page, so the
+        // mark counts as done once the worker set it. While the worker is
+        // stopped, any of Cohelm's open pages sets the button meanwhile.
+        if self.in_worker(&expression).await {
             self.marked = Some(wanted);
             self.mark_tries = 0;
+        } else {
+            self.in_any_cohelm_page(&expression).await;
         }
     }
 
