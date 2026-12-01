@@ -59,6 +59,7 @@ pub(crate) async fn run(
         failed: HashMap::new(),
         worker: None,
         marked: None,
+        mark_tries: 0,
     };
     let mut events = browser.watch();
     let mut changed = control.agents.watch();
@@ -91,14 +92,14 @@ pub(crate) async fn run(
                 if seen.is_err() {
                     return;
                 }
-                pages.mark().await;
+                pages.mark_afresh().await;
                 pages.push_all().await;
             }
             seen = tabs_changed.changed() => {
                 if seen.is_err() {
                     return;
                 }
-                pages.mark().await;
+                pages.mark_afresh().await;
                 pages.push_all().await;
             }
             seen = windows_changed.changed() => {
@@ -135,6 +136,9 @@ struct Pages {
     /// What the toolbar button shows now: whether an update is out, and the
     /// pages it marks as an Agent's.
     marked: Option<(bool, Vec<String>)>,
+    /// How many times in a row the button couldn't show what's wanted. The
+    /// Helper stops asking after MAX_TRIES, until something changes.
+    mark_tries: u32,
 }
 
 /// What a prompt window asks the person.
@@ -190,7 +194,7 @@ impl Pages {
                     self.failed.remove(target);
                     self.found(target).await;
                 } else if method == "Target.targetCreated" && background(info) {
-                    self.mark().await;
+                    self.mark_afresh().await;
                 }
             }
             "Target.targetDestroyed" => {
@@ -318,7 +322,7 @@ impl Pages {
             self.control.update.borrow().is_some(),
             self.control.tabs.working_pages(),
         );
-        if self.marked.as_ref() == Some(&wanted) {
+        if self.marked.as_ref() == Some(&wanted) || self.mark_tries >= MAX_TRIES {
             return;
         }
         let expression = format!(
@@ -327,7 +331,16 @@ impl Pages {
         );
         if self.in_worker(&expression).await {
             self.marked = Some(wanted);
+            self.mark_tries = 0;
+        } else {
+            self.mark_tries += 1;
         }
+    }
+
+    /// Something the button shows may have changed: try marking it afresh.
+    async fn mark_afresh(&mut self) {
+        self.mark_tries = 0;
+        self.mark().await;
     }
 
     /// The Helper's session with the extension's background worker, attached

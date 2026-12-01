@@ -410,7 +410,7 @@ fn saw(state: &mut State, name: String, session: Option<SessionId>) -> bool {
 /// The name the person sees and approves: the client's own, without control
 /// characters or spaces at either end. Each client is told apart by it, so
 /// one with no name, or one too long to read, isn't let in.
-fn name_of(given: &str) -> Result<String, Refusal> {
+pub(crate) fn name_of(given: &str) -> Result<String, Refusal> {
     let name: String = given.chars().filter(|c| !c.is_control()).collect();
     let name = name.trim();
     if name.is_empty() {

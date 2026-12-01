@@ -6,9 +6,9 @@ A Background window is an ordinary window of the same browser and profile, so it
 
 The Agents list shows each Background window with its Agent, its page and the Agent's latest tool. "Bring up" restores and focuses the window from the extension. The person then takes over the tab from the toolbar button as in any shared tab.
 
-A **Pause** for an Agent that has a Background window open doesn't jump onto the screen: Cohelm's Pause window opens minimized, and the extension's worker raises a system notification (`chrome.notifications`, which needs the `notifications` permission and an icon). Clicking it brings the Pause up. The notification goes when the Pause is answered or its window closes.
+A **Pause** for an Agent that has a Background window open doesn't jump onto the screen: Cohelm's Pause window opens minimized, and the extension's worker raises a system notification (`chrome.notifications`, which needs the `notifications` permission and an icon). Clicking it brings the Pause up. If the notification can't be raised, the Pause comes up on screen as any Pause does. The notification goes when the Pause is answered or its window closes.
 
-When an Agent leaves the connected list, because it finished, its session timed out or the person disconnected it, the Helper closes its Background windows.
+Whenever the Agents or the windows change, the Helper closes each Background window whose Agent isn't connected: it finished, its session timed out, or the person disconnected it. So a window that opens just as its Agent goes closes too.
 
 ## Considered options
 

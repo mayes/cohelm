@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -138,19 +142,11 @@ impl ServerHandler for Helper {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(refusal.to_string())]).into());
         }
+        // From here on, the name as the person sees it.
+        let name = crate::agents::name_of(&name).unwrap_or(name);
         let listing = request.name == "list_pages";
         self.background.doing(&name, &request.name);
-        let mut response = if request.name == "new_page" {
-            let _one_at_a_time = self.opening.lock().await;
-            let mode = self.agents.mode_picked(&name).unwrap_or(self.agent_mode);
-            self.background
-                .next_page_for((mode == AgentMode::Background).then_some(name.as_str()));
-            let response = self.run_tool(request, &name, &context).await;
-            self.background.next_page_for(None);
-            response?
-        } else {
-            self.run_tool(request, &name, &context).await?
-        };
+        let mut response = self.run_tool(request, &name, &context).await?;
         // Tell the Agent what the person did about tabs since its last call.
         if let CallToolResponse::Complete(result) = &mut response {
             if listing {
@@ -238,6 +234,18 @@ impl Helper {
                 }
             }
         }
+        // A new page opens where its Agent works. One opens at a time, held
+        // only while it opens, after any Pause.
+        let _opening = if request.name == "new_page" {
+            let one_at_a_time = self.opening.clone().lock_owned().await;
+            let mode = self.agents.mode_picked(name).unwrap_or(self.agent_mode);
+            Some(self.background.open_next_page(
+                (mode == AgentMode::Background).then_some(name),
+                one_at_a_time,
+            ))
+        } else {
+            None
+        };
         self.backend
             .call_tool_once(request)
             .await
@@ -825,34 +833,43 @@ pub async fn start(config: HelperConfig) -> Result<RunningHelper, HelperError> {
     })
 }
 
-/// Close an Agent's Background windows once it has gone: it finished and
-/// its connection closed, or the person disconnected it.
+/// Close each Background window whose Agent isn't connected: it finished,
+/// its session ended, or the person disconnected it. Checked whenever the
+/// Agents or the windows change, so a window that opens just as its Agent
+/// goes is closed too.
 async fn close_background_windows(
     browser: bridge::Asker,
     control: Control,
     cancel: CancellationToken,
 ) {
-    let mut changed = control.agents.watch();
-    let mut connected: BTreeSet<String> = BTreeSet::new();
+    let mut agents_changed = control.agents.watch();
+    let mut windows_changed = control.background.watch();
+    let mut closing: HashSet<String> = HashSet::new();
     loop {
-        let now: BTreeSet<String> = control.agents.snapshot().connected.into_iter().collect();
-        for gone in connected.difference(&now) {
-            for page in control.background.pages_of(gone) {
-                tracing::info!("closing a Background window of {gone}, which has gone");
-                let _ = browser
-                    .ask(
-                        "Target.closeTarget",
-                        serde_json::json!({ "targetId": page }),
-                    )
-                    .await;
+        let connected: BTreeSet<String> = control.agents.snapshot().connected.into_iter().collect();
+        let windows = control.background.windows();
+        closing.retain(|page| windows.iter().any(|(p, _)| p == page));
+        for (page, agent) in windows {
+            if connected.contains(&agent) || !closing.insert(page.clone()) {
+                continue;
             }
+            tracing::info!("closing a Background window of {agent}, which has gone");
+            let _ = browser
+                .ask(
+                    "Target.closeTarget",
+                    serde_json::json!({ "targetId": page }),
+                )
+                .await;
         }
-        connected = now;
-        if cancel
-            .run_until_cancelled(changed.changed())
-            .await
-            .is_none_or(|r| r.is_err())
-        {
+        let woke = cancel
+            .run_until_cancelled(async {
+                tokio::select! {
+                    r = agents_changed.changed() => r,
+                    r = windows_changed.changed() => r,
+                }
+            })
+            .await;
+        if woke.is_none_or(|r| r.is_err()) {
             return;
         }
     }

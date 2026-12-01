@@ -58,7 +58,7 @@ jobs:
           npx -y "chrome-devtools-mcp@$version" --help > /dev/null
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
         env:
           COHELM_TEST_CHROME: ${{ steps.chrome.outputs.path }}
           # Linux runners block Chromium's sandbox.

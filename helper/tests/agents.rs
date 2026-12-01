@@ -238,10 +238,11 @@ async fn the_person_answers_in_cohelms_prompt_and_agents_list() {
         &helper,
         "agents.html",
         "document.querySelectorAll('#allowed .row').length > 0",
-        "[...document.querySelectorAll('#allowed .row')].map(r => r.textContent)",
+        "[...document.querySelectorAll('#allowed .row')].map(r => \
+           [...r.children].map(c => c.tagName === 'SELECT' ? c.value : c.textContent).join('|'))",
     )
     .await;
-    assert_eq!(listed, json!(["promptedconnectedDisconnect"]));
+    assert_eq!(listed, json!(["prompted|connected|onScreen|Disconnect"]));
     let shown = in_page(
         &helper,
         "agents.html",
