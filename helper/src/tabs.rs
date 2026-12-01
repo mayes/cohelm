@@ -11,7 +11,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -96,6 +96,16 @@ const MAX_SESSIONS: usize = 1024;
 /// How long the Helper waits to see which page is in a tab.
 const LOOK_INSIDE: Duration = Duration::from_secs(2);
 
+/// How long a new tab an Agent asked for may take to appear before Cohelm
+/// stops expecting it, so the person's next new tab isn't taken for it.
+const OPENING: Duration = Duration::from_secs(10);
+
+/// Whether a tab's address is the one an Agent asked for, give or take the
+/// slash a browser adds after a bare host.
+fn same_address(url: &str, wanted: &str) -> bool {
+    url.trim_end_matches('/') == wanted.trim_end_matches('/')
+}
+
 /// The person's tabs as Agents may use them. Shared by the bridge, Cohelm's
 /// pages and the MCP server.
 pub(crate) struct Tabs {
@@ -118,12 +128,15 @@ struct State {
     working: HashSet<String>,
     /// Each open tab's title and address, as the browser reports them.
     known: HashMap<String, (String, String)>,
-    /// New tabs Agents asked for whose tab hasn't attached yet.
-    due: u32,
+    /// New tabs Agents asked for whose tab hasn't attached yet: when, and
+    /// the address asked for.
+    due: VecDeque<(u64, Instant, String)>,
     notes: VecDeque<(u64, String)>,
     last_note: u64,
-    /// The last note each Agent session has been given.
-    seen: HashMap<SessionId, u64>,
+    /// The last note each Agent session has been given, and when it last
+    /// called, counted in calls.
+    seen: HashMap<SessionId, (u64, u64)>,
+    calls: u64,
 }
 
 impl State {
@@ -204,6 +217,17 @@ impl Tabs {
         }
     }
 
+    /// Whether Chrome DevTools MCP may attach to this page outside a tab
+    /// session. A page Cohelm hasn't seen inside a tab is allowed only when
+    /// every tab is shared.
+    pub fn page_allowed(&self, page: &str) -> bool {
+        let state = self.lock();
+        match state.pages.get(page) {
+            Some(tab) => state.allowed(tab),
+            None => state.policy == TabPolicy::All,
+        }
+    }
+
     /// Whether an Agent is working in the tab this page is in.
     pub fn working_in(&self, page: &str) -> bool {
         let state = self.lock();
@@ -227,16 +251,24 @@ impl Tabs {
         if state.taken.contains(tab) {
             return false;
         }
-        let asked_for = state.due > 0 && info["url"] == "about:blank";
+        let now = Instant::now();
+        state
+            .due
+            .retain(|(_, when, _)| now.duration_since(*when) < OPENING);
+        let url = info["url"].as_str().unwrap_or_default();
+        let asked_for = state.due.iter().position(|(_, _, wanted)| {
+            // A new tab has no address of its own until its page commits.
+            url.is_empty() || url == "about:blank" || same_address(url, wanted)
+        });
         let opened_by_shared = info["openerId"]
             .as_str()
             .and_then(|opener| state.pages.get(opener))
             .is_some_and(|opener| state.allowed(opener));
-        if !(asked_for || opened_by_shared) {
+        if !(asked_for.is_some() || opened_by_shared) {
             return false;
         }
-        if asked_for {
-            state.due -= 1;
+        if let Some(i) = asked_for {
+            state.due.remove(i);
         }
         state.shared.insert(tab.to_owned());
         state.unshared.remove(tab);
@@ -245,15 +277,22 @@ impl Tabs {
         true
     }
 
-    /// An Agent asked for a new tab.
-    pub fn agent_opening(&self) {
-        self.lock().due += 1;
+    /// An Agent asked for a new tab at `url`, in the request `id`.
+    pub fn agent_opening(&self, id: u64, url: &str) {
+        let url = if url.is_empty() { "about:blank" } else { url };
+        self.lock()
+            .due
+            .push_back((id, Instant::now(), url.to_owned()));
     }
 
-    /// The new tab an Agent asked for didn't open.
-    pub fn agent_open_failed(&self) {
-        let mut state = self.lock();
-        state.due = state.due.saturating_sub(1);
+    /// The new tab an Agent asked for in the request `id` didn't open.
+    pub fn agent_open_failed(&self, id: u64) {
+        self.lock().due.retain(|(asked, _, _)| *asked != id);
+    }
+
+    /// Chrome DevTools MCP went, so no new tab it asked for is still due.
+    pub fn agents_gone(&self) {
+        self.lock().due.clear();
     }
 
     /// Chrome DevTools MCP attached to a tab.
@@ -381,10 +420,23 @@ impl Tabs {
     pub fn notes_for(&self, session: &SessionId) -> Vec<String> {
         let mut state = self.lock();
         let last = state.last_note;
-        if state.seen.len() >= MAX_SESSIONS && !state.seen.contains_key(session) {
-            state.seen.clear();
+        if state.seen.len() >= MAX_SESSIONS
+            && !state.seen.contains_key(session)
+            && let Some(oldest) = state
+                .seen
+                .iter()
+                .min_by_key(|(_, (_, call))| *call)
+                .map(|(s, _)| s.clone())
+        {
+            // Forget the session that has gone longest without a call.
+            state.seen.remove(&oldest);
         }
-        let seen = state.seen.insert(session.clone(), last).unwrap_or(last);
+        state.calls += 1;
+        let call = state.calls;
+        let (seen, _) = state
+            .seen
+            .insert(session.clone(), (last, call))
+            .unwrap_or((last, call));
         state
             .notes
             .iter()
@@ -394,13 +446,18 @@ impl Tabs {
     }
 
     /// How many of the person's open tabs with a web page in them Agents
-    /// can't see.
+    /// can't see and could ask for. A tab the person has taken over isn't
+    /// counted: Agents were told to wait for it.
     pub fn hidden(&self) -> usize {
         let state = self.lock();
         state
             .known
             .iter()
-            .filter(|(tab, (_, url))| !crate::server::browser_own_page(url) && !state.allowed(tab))
+            .filter(|(tab, (_, url))| {
+                !crate::server::browser_own_page(url)
+                    && !state.allowed(tab)
+                    && !state.taken.contains(*tab)
+            })
             .count()
     }
 
@@ -586,7 +643,7 @@ mod tests {
     fn agents_tabs_and_what_they_open_are_shared() {
         let tabs = Tabs::new(TabPolicy::Chosen);
         // The person's new tab isn't the Agent's, even while one is due.
-        tabs.agent_opening();
+        tabs.agent_opening(1, "about:blank");
         assert!(!tabs.admit(&tab("Mine", "chrome://newtab/")));
         assert!(tabs.admit(&tab("Agents", "about:blank")));
         // Only one was due.
@@ -598,10 +655,58 @@ mod tests {
         let mut from_private = tab("Popup2", "https://example.com");
         from_private["openerId"] = "Q".into();
         assert!(!tabs.admit(&from_private));
-        // A request that failed is no longer due.
-        tabs.agent_opening();
-        tabs.agent_open_failed();
+        // A request that failed is no longer due, and only that one.
+        tabs.agent_opening(2, "about:blank");
+        tabs.agent_opening(3, "https://example.com");
+        tabs.agent_open_failed(2);
+        assert!(tabs.admit(&tab("Asked", "https://example.com/")));
         assert!(!tabs.admit(&tab("Late", "about:blank")));
+        // Nothing stays due once the Agents' connection goes.
+        tabs.agent_opening(4, "");
+        tabs.agents_gone();
+        assert!(!tabs.admit(&tab("Mine2", "about:blank")));
+    }
+
+    #[test]
+    fn a_busy_helper_forgets_only_the_quietest_session() {
+        let tabs = Tabs::new(TabPolicy::Chosen);
+        let active: SessionId = "active".into();
+        tabs.notes_for(&active);
+        for i in 1..MAX_SESSIONS {
+            tabs.notes_for(&format!("idle {i}").into());
+        }
+        tabs.notes_for(&active);
+        tabs.seen(&tab("T1", "https://mail.example"));
+        tabs.apply(TabAct::Share, "T1");
+        tabs.notes_for(&"newcomer".into());
+        assert_eq!(
+            tabs.notes_for(&active).len(),
+            1,
+            "the active Agent still hears"
+        );
+    }
+
+    #[test]
+    fn a_tab_taken_over_isnt_one_to_ask_for() {
+        let tabs = Tabs::new(TabPolicy::Chosen);
+        tabs.seen(&tab("T1", "https://mail.example"));
+        tabs.seen(&tab("T2", "https://bank.example"));
+        assert_eq!(tabs.hidden(), 2);
+        tabs.apply(TabAct::Share, "T1");
+        tabs.apply(TabAct::TakeOver, "T1");
+        assert_eq!(tabs.hidden(), 1);
+    }
+
+    #[test]
+    fn pages_outside_a_tab_session_follow_their_tab() {
+        let tabs = Tabs::new(TabPolicy::Chosen);
+        assert!(!tabs.page_allowed("P1"), "unknown pages are private");
+        tabs.learn_page("P1", "T1");
+        assert!(!tabs.page_allowed("P1"));
+        tabs.apply(TabAct::Share, "T1");
+        assert!(tabs.page_allowed("P1"));
+        let all = Tabs::new(TabPolicy::All);
+        assert!(all.page_allowed("P2"));
     }
 
     #[test]

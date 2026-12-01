@@ -12,7 +12,6 @@ chrome.runtime.onInstalled.addListener(ready);
 chrome.runtime.onStartup.addListener(ready);
 
 const AGENT_MARK = "AI";
-let marked = new Set();
 
 // The Helper names pages by their DevTools target; the button needs tabs.
 async function tabsOf(pages) {
@@ -26,25 +25,15 @@ async function tabsOf(pages) {
 }
 
 // Called by the Helper. Returns true once the button shows what it asked.
+// Every tab is set each time, so nothing rests on what this worker
+// remembers: it may have restarted since the last call.
 globalThis.cohelmMark = async ({ update, working }) => {
   await chrome.action.setBadgeText({ text: update ? "1" : "" });
-  const tabs = await tabsOf(working);
-  for (const tabId of marked) {
-    if (!tabs.has(tabId)) {
-      // Back to the button every tab shows. A closed tab has nothing to clear.
-      await chrome.action.setBadgeText({ tabId, text: null }).catch(() => {});
-      const title = await chrome.action.getTitle({});
-      await chrome.action.setTitle({ tabId, title }).catch(() => {});
-    }
+  const marked = await tabsOf(working);
+  for (const { id } of await chrome.tabs.query({})) {
+    // null puts a tab back on the button every tab shows.
+    const text = marked.has(id) ? AGENT_MARK : null;
+    await chrome.action.setBadgeText({ tabId: id, text }).catch(() => {});
   }
-  for (const tabId of tabs) {
-    await chrome.action.setBadgeText({ tabId, text: AGENT_MARK }).catch(() => {});
-    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#2456d6" }).catch(() => {});
-    await chrome.action
-      .setTitle({ tabId, title: "Cohelm: an Agent is working in this tab" })
-      .catch(() => {});
-  }
-  marked = tabs;
   return true;
 };
-

@@ -341,6 +341,13 @@ struct Client {
     roots: HashMap<String, String>,
     /// The tab each session is in.
     tab_of: HashMap<String, String>,
+    /// The session each nested session was attached in.
+    parent_of: HashMap<String, String>,
+    /// The target each session is attached to.
+    target_of: HashMap<String, String>,
+    /// Sessions in a tab the person took over or stopped sharing: the
+    /// client was told they ended, and the browser hasn't confirmed yet.
+    gone: HashSet<String>,
 }
 
 struct Relay {
@@ -408,6 +415,9 @@ impl Relay {
                         tx,
                         sessions: HashSet::new(),
                         roots: HashMap::new(),
+                        parent_of: HashMap::new(),
+                        target_of: HashMap::new(),
+                        gone: HashSet::new(),
                         tab_of: HashMap::new(),
                     });
                 }
@@ -462,21 +472,24 @@ impl Relay {
             }
             return;
         }
-        let new_tab = message["method"] == "Target.createTarget"
-            && message.get("sessionId").is_none()
-            && message["params"]["url"]
+        let new_tab = (message["method"] == "Target.createTarget"
+            && message.get("sessionId").is_none())
+        .then(|| {
+            message["params"]["url"]
                 .as_str()
-                .is_none_or(|url| url == "about:blank");
+                .unwrap_or_default()
+                .to_owned()
+        });
         if let Some(own) = message.get_mut("id") {
             let relay_id = self.next_relay_id();
             self.pending.insert(
                 relay_id,
                 (client_id, std::mem::replace(own, relay_id.into())),
             );
-            if new_tab {
+            if let Some(url) = new_tab {
                 // The tab the Agent asked for is its own to work in.
                 self.creating.insert(relay_id);
-                self.tabs.agent_opening();
+                self.tabs.agent_opening(relay_id, &url);
             }
         }
         let _ = self.to_pipe.send(message.to_string()).await;
@@ -485,14 +498,19 @@ impl Relay {
     /// Why the client's command may not reach the browser: it's for a tab
     /// the person hasn't shared, or has taken over.
     fn refused(&self, message: &Value) -> Option<&'static str> {
-        let in_tab = message
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .and_then(|s| self.client.as_ref()?.tab_of.get(s));
-        if in_tab.is_some_and(|tab| !self.tabs.allowed(tab)) {
+        let session = message.get("sessionId").and_then(Value::as_str);
+        let in_tab = session.and_then(|s| self.client.as_ref()?.tab_of.get(s));
+        let gone =
+            session.is_some_and(|s| self.client.as_ref().is_some_and(|c| c.gone.contains(s)));
+        if gone || in_tab.is_some_and(|tab| !self.tabs.allowed(tab)) {
             return Some(
                 "The person took over this tab or stopped sharing it, so this step didn't run.",
             );
+        }
+        // Puts a DevTools binding in a page, for the page to use. Nothing
+        // Cohelm runs needs it, and a page must never drive the browser.
+        if message["method"] == "Target.exposeDevToolsProtocol" {
+            return Some("Cohelm doesn't let a page use DevTools.");
         }
         let targeted = matches!(
             message["method"].as_str(),
@@ -501,11 +519,10 @@ impl Relay {
         let target = message["params"]["targetId"].as_str()?;
         let allowed = match self.kinds.get(target).map(String::as_str) {
             Some("tab") => self.tabs.allowed(target),
-            Some("page") => self
-                .tabs
-                .tab_of(target)
-                .is_some_and(|tab| self.tabs.allowed(&tab)),
-            _ => true,
+            // A page, or a target the browser hasn't told the relay of yet,
+            // which could be a private tab's.
+            Some("page" | "iframe") | None => self.tabs.page_allowed(target),
+            Some(_) => true,
         };
         (targeted && !allowed).then_some("The person hasn't shared this tab with Agents.")
     }
@@ -514,15 +531,69 @@ impl Relay {
     /// acted on it.
     async fn act_on_tab(&mut self, act: TabAct, tab: &str) {
         let (before, after) = self.tabs.apply(act, tab);
-        let root = self.client.as_ref().and_then(|c| {
-            c.roots
-                .iter()
-                .find(|(_, t)| *t == tab)
-                .map(|(s, _)| s.clone())
-        });
-        match root {
-            Some(root) if before && !after => self.let_go(&root).await,
-            None if !before && after && self.client.is_some() => {
+        let Some(client) = &self.client else {
+            return;
+        };
+        // Every session the client has in the tab, and whether one of them
+        // reaches it from the top.
+        let inside: Vec<String> = client
+            .tab_of
+            .iter()
+            .filter(|(_, t)| *t == tab)
+            .map(|(s, _)| s.clone())
+            .collect();
+        let reached = inside.iter().any(|s| client.roots.contains_key(s));
+        // The sessions that reach the tab from outside it; letting go of
+        // them takes everything attached inside them too.
+        let tops: Vec<(String, Option<String>)> = inside
+            .iter()
+            .map(|s| (s.clone(), client.parent_of.get(s).cloned()))
+            .filter(|(_, p)| {
+                p.as_ref()
+                    .is_none_or(|p| client.tab_of.get(p) != Some(&tab.to_owned()))
+            })
+            .collect();
+        match (before, after) {
+            (true, false) => {
+                // Tell the client the tab's sessions ended now, deepest first,
+                // not when the browser confirms: it stops using them at once,
+                // and a hand back right after attaches again.
+                let depth = |session: &String| {
+                    std::iter::successors(Some(session), |s| client.parent_of.get(*s))
+                        .take_while(|s| inside.contains(s))
+                        .count()
+                };
+                let mut ended = inside.clone();
+                ended.sort_by_key(|s| std::cmp::Reverse(depth(s)));
+                let mut told = Vec::new();
+                if let Some(client) = &mut self.client {
+                    for session in &ended {
+                        client.roots.remove(session);
+                        client.sessions.remove(session);
+                        client.tab_of.remove(session);
+                        client.gone.insert(session.clone());
+                        let mut event = json!({
+                            "method": "Target.detachedFromTarget",
+                            "params": {
+                                "sessionId": session,
+                                "targetId": client.target_of.remove(session).unwrap_or_default(),
+                            },
+                        });
+                        if let Some(parent) = client.parent_of.remove(session) {
+                            event["sessionId"] = parent.into();
+                        }
+                        told.push(event.to_string());
+                    }
+                }
+                for event in told {
+                    self.send_to_client(event).await;
+                }
+                self.tabs.detached(tab);
+                for (session, parent) in &tops {
+                    self.let_go_in(session, parent.as_deref()).await;
+                }
+            }
+            (false, true) if !reached => {
                 // Its news comes to the client like any tab's, as it now
                 // stands.
                 self.send_own(
@@ -602,7 +673,7 @@ impl Relay {
             // A reply: back to the client that asked, under its own id, and
             // to no one else.
             if self.creating.remove(&id) && message.get("error").is_some() {
-                self.tabs.agent_open_failed();
+                self.tabs.agent_open_failed(id);
             }
             let Some((asker, own)) = self.pending.remove(&id) else {
                 return;
@@ -652,14 +723,14 @@ impl Relay {
                 self.let_go(&attached).await;
                 return;
             }
-            // A tab the person keeps to themselves: let go before the client
-            // hears of it, so no Agent can read or act in it.
+            // A tab the person keeps to themselves, or a page in one, however
+            // the client reached it: let go before the client hears of it, so
+            // no Agent can read or act in it.
             (Some("Target.attachedToTarget"), Some(attached))
-                if parent.is_none()
-                    && info.is_some_and(|i| i["type"] == "tab" && !self.tabs.admit(i)) =>
+                if info.is_some_and(|i| self.keeps_out(i, parent.as_deref())) =>
             {
                 let attached = attached.clone();
-                self.let_go(&attached).await;
+                self.let_go_in(&attached, parent.as_deref()).await;
                 return;
             }
             (Some(m), _) if parent.is_none() && m.starts_with("Target.target") => {
@@ -704,26 +775,34 @@ impl Relay {
                 let target = info
                     .and_then(|i| i["targetId"].as_str())
                     .unwrap_or_default();
-                let tab = match &parent {
-                    None => info
-                        .is_some_and(|i| i["type"] == "tab")
-                        .then(|| target.to_owned()),
-                    Some(p) => client.tab_of.get(p).cloned(),
+                let kind = info.and_then(|i| i["type"].as_str()).unwrap_or_default();
+                let from_parent = parent.as_ref().and_then(|p| client.tab_of.get(p)).cloned();
+                let tab = match kind {
+                    "tab" => Some(target.to_owned()),
+                    "page" if from_parent.is_none() => self.tabs.tab_of(target),
+                    _ => from_parent.clone(),
                 };
                 if parent.is_none() {
                     client.roots.insert(session.clone(), target.to_owned());
-                    if let Some(tab) = &tab {
-                        self.tabs.attached(tab);
-                    }
-                } else if let (Some(tab), Some(p)) = (&tab, &parent)
-                    && client.roots.contains_key(p)
-                    && info.is_some_and(|i| i["type"] == "page" && i.get("subtype").is_none())
+                }
+                if let Some(tab) = &tab
+                    && from_parent.is_none()
+                {
+                    self.tabs.attached(tab);
+                }
+                // Prerendered pages too, as one may become the tab's page.
+                if kind == "page"
+                    && let Some(tab) = &from_parent
                 {
                     self.tabs.learn_page(target, tab);
                 }
                 if let Some(tab) = tab {
                     client.tab_of.insert(session.clone(), tab);
                 }
+                if let Some(p) = &parent {
+                    client.parent_of.insert(session.clone(), p.clone());
+                }
+                client.target_of.insert(session.clone(), target.to_owned());
                 client.sessions.insert(session);
             }
             (Some("Target.attachedToTarget"), Some(session), None) => {
@@ -735,9 +814,17 @@ impl Relay {
                 return;
             }
             (Some("Target.detachedFromTarget"), Some(session), Some(client)) => {
+                if client.gone.remove(&session) {
+                    // The client was told already.
+                    return;
+                }
                 client.sessions.remove(&session);
-                client.tab_of.remove(&session);
-                if let Some(tab) = client.roots.remove(&session) {
+                client.target_of.remove(&session);
+                client.parent_of.remove(&session);
+                let tab = client.tab_of.remove(&session);
+                if client.roots.remove(&session).is_some()
+                    && let Some(tab) = tab
+                {
                     self.tabs.detached(&tab);
                 }
                 if parent
@@ -777,6 +864,8 @@ impl Relay {
             return;
         };
         self.pending.retain(|_, (asker, _)| *asker != client.id);
+        self.creating.clear();
+        self.tabs.agents_gone();
         self.send_own(
             "Target.setAutoAttach",
             json!({ "autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true }),
@@ -789,20 +878,47 @@ impl Relay {
             None,
         )
         .await;
-        for (session, tab) in &client.roots {
-            self.tabs.detached(tab);
+        for session in client.roots.keys() {
+            if let Some(tab) = client.tab_of.get(session) {
+                self.tabs.detached(tab);
+            }
             self.let_go(session).await;
+        }
+    }
+
+    /// Whether to let go of a target the browser attached for the client
+    /// in `parent`, because it's a tab the person keeps to themselves or a
+    /// page in one. A page reached through its tab's session is already
+    /// guarded there.
+    fn keeps_out(&self, info: &Value, parent: Option<&str>) -> bool {
+        let in_tab = parent.is_some_and(|p| {
+            self.client
+                .as_ref()
+                .is_some_and(|c| c.tab_of.contains_key(p))
+        });
+        match info["type"].as_str() {
+            Some("tab") => !self.tabs.admit(info),
+            Some("page") if !in_tab => info["targetId"]
+                .as_str()
+                .is_none_or(|page| !self.tabs.page_allowed(page)),
+            _ => false,
         }
     }
 
     /// Resume a tab that may be waiting for a debugger, and detach from it.
     async fn let_go(&mut self, session: &str) {
+        self.let_go_in(session, None).await;
+    }
+
+    /// Let go of a session attached inside `parent`, which only `parent`
+    /// can detach.
+    async fn let_go_in(&mut self, session: &str, parent: Option<&str>) {
         self.send_own("Runtime.runIfWaitingForDebugger", json!({}), Some(session))
             .await;
         self.send_own(
             "Target.detachFromTarget",
             json!({ "sessionId": session }),
-            None,
+            parent,
         )
         .await;
     }
@@ -1110,8 +1226,21 @@ mod tests {
         assert_eq!(next(&mut heard)["params"]["sessionId"], "p2");
         assert!(tabs.working_in("P1"));
 
-        // Taking it over lets go, and stops the client's steps there at once.
+        // Taking it over ends the client's sessions there at once, deepest
+        // first, and lets go of the tab.
         act(TabAct::TakeOver, "T1").await.unwrap();
+        let page_ended = next(&mut heard);
+        assert_eq!(
+            (
+                page_ended["sessionId"].clone(),
+                page_ended["params"].clone()
+            ),
+            (json!("s2"), json!({ "sessionId": "p2", "targetId": "P1" }))
+        );
+        let tab_ended = next(&mut heard);
+        assert_eq!(tab_ended["method"], "Target.detachedFromTarget");
+        assert_eq!(tab_ended["params"]["sessionId"], "s2");
+        assert!(tab_ended.get("sessionId").is_none());
         assert_eq!(next(&mut pipe)["sessionId"], "s2");
         let detach = next(&mut pipe);
         assert_eq!(detach["method"], "Target.detachFromTarget");
@@ -1139,7 +1268,7 @@ mod tests {
             json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "s2" } }),
         );
         settle().await;
-        assert_eq!(next(&mut heard)["method"], "Target.detachedFromTarget");
+        assert!(heard.try_recv().is_err(), "told once");
         assert!(!tabs.working_in("P1"), "the mark clears");
 
         // Handing it back attaches the client again.
@@ -1160,6 +1289,56 @@ mod tests {
         settle().await;
         assert!(heard.try_recv().is_err());
         assert_eq!(next(&mut pipe)["sessionId"], "s4");
+        assert_eq!(next(&mut pipe)["method"], "Target.detachFromTarget");
+
+        // Handed back before the browser confirms the take over: the client
+        // is attached again all the same.
+        act(TabAct::TakeOver, "T3").await.unwrap();
+        assert_eq!(next(&mut heard)["params"]["sessionId"], "s3");
+        assert_eq!(next(&mut pipe)["sessionId"], "s3");
+        assert_eq!(next(&mut pipe)["params"]["sessionId"], "s3");
+        act(TabAct::HandBack, "T3").await.unwrap();
+        let again = next(&mut pipe);
+        assert_eq!(
+            (again["method"].clone(), again["params"]["targetId"].clone()),
+            (json!("Target.attachToTarget"), json!("T3"))
+        );
+        from_browser(tab_attached("s5", "T3", "about:blank"));
+        settle().await;
+        assert_eq!(next(&mut heard)["params"]["sessionId"], "s5");
+
+        // A private tab's page attached outside its tab, or a private tab
+        // attached inside another session, is let go just the same.
+        from_browser(json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": "s6", "waitingForDebugger": false,
+            "targetInfo": { "targetId": "P9", "type": "page", "url": "https://bank.example" } } }));
+        from_browser(
+            json!({ "sessionId": "s5", "method": "Target.attachedToTarget", "params": {
+            "sessionId": "s7", "waitingForDebugger": false,
+            "targetInfo": { "targetId": "T7", "type": "tab", "url": "https://mail.example" } } }),
+        );
+        settle().await;
+        assert!(heard.try_recv().is_err(), "the client hears of neither");
+        assert_eq!(next(&mut pipe)["sessionId"], "s6");
+        assert!(next(&mut pipe).get("sessionId").is_none());
+        assert_eq!(next(&mut pipe)["sessionId"], "s7");
+        let inner = next(&mut pipe);
+        assert_eq!(
+            (
+                inner["sessionId"].clone(),
+                inner["params"]["sessionId"].clone()
+            ),
+            (json!("s5"), json!("s7")),
+            "detached in the session it was attached in"
+        );
+
+        // No new tab stays due once the client goes.
+        from_client(json!({ "id": 11, "method": "Target.createTarget", "params": {} }));
+        settle().await;
+        assert_eq!(next(&mut pipe)["method"], "Target.createTarget");
+        events.send(Event::Disconnected(1)).unwrap();
+        settle().await;
+        assert!(!tabs.admit(&json!({ "targetId": "T8", "type": "tab", "url": "about:blank" })));
     }
 
     #[test]

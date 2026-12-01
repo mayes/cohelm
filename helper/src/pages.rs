@@ -324,8 +324,12 @@ impl Pages {
                 }),
             )
             .await;
-        if set.is_ok_and(|r| r["result"]["value"] == true) {
-            self.marked = Some(wanted);
+        match set {
+            Ok(r) if r["result"]["value"] == true => self.marked = Some(wanted),
+            Ok(_) => {}
+            // The session is gone, perhaps with news of it missed: attach
+            // again next time.
+            Err(_) => self.worker = None,
         }
     }
 
