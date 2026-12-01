@@ -1,8 +1,8 @@
 # Cohelm browser build
 
-Cohelm's browser is [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) with a thin Cohelm layer on top. The release it's built on is pinned in [`ungoogled-chromium.env`](ungoogled-chromium.env).
+Cohelm's browser is [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) with a thin Cohelm layer on top. The release it's built on is pinned for each platform in [`ungoogled-chromium.env`](ungoogled-chromium.env). The two can differ for a few days, because the Mac and Windows build repos tag each release separately.
 
-Full builds take hours and run on the project's self-hosted build machines (ADR 0003). Nothing here runs on GitHub's hosted runners except the script tests.
+Full builds take hours and run on the project's self-hosted build machines (ADR 0003). Nothing here runs on GitHub's hosted runners except the script tests and the packaging check.
 
 ## What Cohelm adds
 
@@ -21,12 +21,14 @@ Cohelm doesn't change the user agent or client hints. Sites see the same strings
 ## Building
 
 ```bash
-browser/scripts/checkout-platform.sh macos build/uc-macos
-browser/scripts/apply-cohelm.sh build/uc-macos flags.macos.gn
-# then the platform repo's own build, from build/uc-macos
+browser/scripts/build-macos.sh build/uc-macos
 ```
 
-On Windows the platform is `windows` and the flags file is `flags.windows.gn`. `checkout-platform.sh` refuses a tag that doesn't carry the pinned ungoogled-chromium release.
+```powershell
+browser\scripts\build-windows.ps1 -Work C:\uc
+```
+
+Each checks out the platform repo at its pinned tag (`checkout-platform.sh`, which refuses a tag that doesn't carry the pinned ungoogled-chromium release), adds Cohelm's layer (`apply-cohelm.sh`), runs the platform repo's own build, and prints where the browser is. The machine needs what the platform repo's README lists: for [Mac](https://github.com/ungoogled-software/ungoogled-chromium-macos) Xcode and a few Homebrew tools, for [Windows](https://github.com/ungoogled-software/ungoogled-chromium-windows) Visual Studio, Python, 7-Zip and Git. Give each a new folder and about 100 GB of disk.
 
 ## Packaging
 
@@ -42,12 +44,32 @@ browser/packaging/package-windows.ps1 -Browser path\to\build -Helper helper\targ
 
 The Windows script needs Inno Setup 6. Both download Node and Chrome DevTools MCP at the versions pinned in [`packaging/runtime.env`](packaging/runtime.env) and stop if a checksum doesn't match. To check an installed Cohelm, point `COHELM_PACKAGED_HELPER` at its Helper and run `cargo test --release --test packaged` in `helper/`.
 
+## Releasing
+
+[`release.yml`](../.github/workflows/release.yml) builds both platforms on the project's own machines and drafts a GitHub Release with the downloads. It runs only when a maintainer starts it from the Actions tab, and it never tags or publishes: the draft gets its tag when a person publishes it.
+
+### The build machines
+
+Each is a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) for this repo with the extra label `cohelm-build`, set up for the platform build above, plus Rust (the workflow installs it with rustup) and, on Windows, Inno Setup 6.
+
+- The smoke test opens Cohelm's windows on the machine's screen, so the runner runs as a signed-in person: on a Mac as its own launch agent (`svc.sh install` does this) or `run.sh`.
+- On Windows, the smoke test installs Cohelm for the runner's account and removes it afterwards. It stops if Cohelm is already installed for that account, so it never touches one someone uses.
+- This repo is public, and a pull request from a fork could ask for a self-hosted runner. Under Settings, Actions, keep **Require approval for all external contributors** on, and keep the runners offline except while a release builds.
+
+### Steps
+
+1. Set the version in `helper/Cargo.toml` (and `Cargo.lock`) and `extension/manifest.json`, and merge that to `main`.
+2. Start **Release (draft)** from the Actions tab on `main`, with that version. Untick a platform to build only the other.
+3. Each build takes hours, then runs the smoke test: attaching to a tab, the site seeing plain Chrome, a Pause on a risky step, the History, and the built-in extension on every start. A build that fails its smoke test adds nothing to the draft.
+4. Go through the privacy checklist below on each build, and the checks by hand: opening it past Gatekeeper and SmartScreen, a Pause's notification, and the setup wizard's imports.
+5. Read the draft's notes, from [`docs/release-notes.md`](../docs/release-notes.md), and update them. Publish the draft, which tags the commit it was built from.
+
 ## Moving to a new release
 
 ungoogled-chromium usually follows a Chromium security release within days. Cohelm aims to follow within a week.
 
-1. Find the new release and the matching tags in [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos/tags) and [ungoogled-chromium-windows](https://github.com/ungoogled-software/ungoogled-chromium-windows/tags). If one platform has no tag yet, wait or ship the other first.
-2. Update all three lines in `ungoogled-chromium.env` in one commit.
+1. Find the new release and the matching tags in [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos/tags) and [ungoogled-chromium-windows](https://github.com/ungoogled-software/ungoogled-chromium-windows/tags). If one platform has no tag yet, move the other one first.
+2. Update the platform's version and tag in `ungoogled-chromium.env` together, in one commit.
 3. For each patch in `patches/series`, check it still applies to the new source: unpack the source with the platform repo, apply upstream's patches, then `patch -p1 --dry-run` each Cohelm patch in order. Refresh any that fail, and drop any the new release made unneeded.
 4. Check each flag in `flags.gn` still exists: `gn args out/Default --list --short` lists them. A flag that no longer exists is removed, and the reason goes in the commit.
 5. Build both platforms on the build machines, run the release smoke test, and go through the privacy checklist below.

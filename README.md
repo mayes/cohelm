@@ -2,7 +2,38 @@
 
 Open-source agent browser where you and your AI agents share the same sessions and logins. Connect Claude, ChatGPT or any MCP client, and risky steps pause for your OK by default.
 
-Status: planning. Nothing to install yet.
+Status: the 0.1 beta for Mac and Windows is being readied. It isn't out yet.
+
+## Install
+
+Download Cohelm from the [Releases page](https://github.com/mayes/cohelm/releases): the `.dmg` for your Mac (`arm64` for Apple silicon, `x64` for Intel), or the `-setup.exe` for Windows. Each download has a `.sha256` file beside it to check it against.
+
+The 0.1 beta isn't signed by Apple or Microsoft yet (ADR 0003), so your computer warns you the first time you open it.
+
+### Mac
+
+1. Open the `.dmg` and drag Cohelm to Applications.
+2. Open Cohelm. macOS says it can't check it for malware. Choose **Done**.
+3. Open **System Settings**, then **Privacy & Security**. Near the bottom, next to the message about Cohelm, choose **Open Anyway**, and confirm with your password.
+
+You do this once. On macOS 14 and earlier, you can instead Control-click Cohelm in Applications, choose **Open**, then **Open** again.
+
+### Windows
+
+1. Run `Cohelm-<version>-windows-x64-setup.exe`. If your browser warns that it isn't commonly downloaded, choose to keep it.
+2. Windows SmartScreen says it protected your PC. Choose **More info**, then **Run anyway**.
+
+Cohelm installs for you alone, with no administrator needed. If Smart App Control is on, Windows blocks unsigned apps with no way past, so Cohelm 0.1 can't run there.
+
+### First start
+
+Cohelm opens a short setup wizard: bring in your bookmarks and passwords if you like, sign in to the sites you use, and choose whether AI apps work in your on-screen tabs or in Background windows. Then point your AI app at `http://127.0.0.1:47600/mcp`, for example:
+
+```
+claude mcp add --transport http cohelm http://127.0.0.1:47600/mcp
+```
+
+The first time an app calls a tool, Cohelm asks whether to allow it.
 
 License: Apache 2.0 (see `LICENSE`).
 

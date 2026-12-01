@@ -59,12 +59,15 @@ impl Update {
     }
 }
 
-/// The download a person on this computer wants from a release.
+/// The download a person on this computer wants from a release, named as
+/// the packaging scripts name it.
 fn installer_suffix() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        Some(".dmg")
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("-macos-arm64.dmg")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("-macos-x64.dmg")
     } else if cfg!(windows) {
-        Some(".exe")
+        Some("-windows-x64-setup.exe")
     } else {
         None
     }
@@ -179,8 +182,9 @@ mod tests {
             "prerelease": false,
             "html_url": format!("{RELEASES}tag/{tag}"),
             "assets": [
-                { "browser_download_url": format!("{RELEASES}download/{tag}/Cohelm-{tag}.dmg") },
-                { "browser_download_url": format!("{RELEASES}download/{tag}/Cohelm-{tag}-setup.exe") },
+                { "browser_download_url": format!("{RELEASES}download/{tag}/Cohelm-{tag}-macos-x64.dmg") },
+                { "browser_download_url": format!("{RELEASES}download/{tag}/Cohelm-{tag}-macos-arm64.dmg") },
+                { "browser_download_url": format!("{RELEASES}download/{tag}/Cohelm-{tag}-windows-x64-setup.exe") },
             ],
         })
     }
@@ -192,15 +196,25 @@ mod tests {
     #[test]
     fn a_newer_release_links_its_notes_and_download() {
         let feed = json!([release("v0.1.0"), release("v0.2.0"), release("v0.1.5")]);
-        let update = newest(&feed, &v("0.1.0"), Some(".dmg")).unwrap();
+        let update = newest(&feed, &v("0.1.0"), Some("-macos-arm64.dmg")).unwrap();
         assert_eq!(update.version, "0.2.0");
         assert_eq!(update.notes, format!("{RELEASES}tag/v0.2.0"));
         assert_eq!(
             update.download,
-            format!("{RELEASES}download/v0.2.0/Cohelm-v0.2.0.dmg")
+            format!("{RELEASES}download/v0.2.0/Cohelm-v0.2.0-macos-arm64.dmg"),
+            "the Mac's own architecture"
         );
-        let windows = newest(&feed, &v("0.1.0"), Some(".exe")).unwrap();
-        assert!(windows.download.ends_with("-setup.exe"));
+        let windows = newest(&feed, &v("0.1.0"), Some("-windows-x64-setup.exe")).unwrap();
+        assert!(windows.download.ends_with("-windows-x64-setup.exe"));
+        // This computer's own download, as the packaging scripts name it.
+        if let Some(suffix) = installer_suffix() {
+            assert!(
+                newest(&feed, &v("0.1.0"), Some(suffix))
+                    .unwrap()
+                    .download
+                    .ends_with(suffix)
+            );
+        }
         // Nothing for this computer: the release's page.
         assert_eq!(
             newest(&feed, &v("0.1.0"), None).unwrap().download,

@@ -1,6 +1,7 @@
 //! Smoke test of an installed Cohelm: the person starts the app, the Helper
 //! starts the bundled browser with the built-in extension, and an Agent works
-//! in the person's tab through the bundled Chrome DevTools MCP.
+//! in the person's tab through the bundled Chrome DevTools MCP, a risky
+//! step waits at a Pause, and the History records both.
 //!
 //! Set COHELM_PACKAGED_HELPER to the installed Helper: on a Mac
 //! `Cohelm.app/Contents/MacOS/Cohelm`, on Windows the installed `Cohelm.exe`.
@@ -89,6 +90,57 @@ async fn installed_cohelm_starts_its_browser_and_serves_an_agent() {
         "site sees no Cohelm name:\n{seen}"
     );
 
+    // A risky step waits at a Pause. Nobody answers here, so it's blocked
+    // when the installed app's wait runs out, and never reaches the page.
+    call(
+        &agent,
+        "navigate_page",
+        json!({ "pageId": page_id, "type": "url", "url": format!("{site}/compose") }),
+    )
+    .await;
+    let compose = call(&agent, "take_snapshot", json!({ "pageId": page_id })).await;
+    let send = uid_of(&compose, "\"Send message\"");
+    let held = tokio::time::timeout(
+        Duration::from_secs(240),
+        agent.call_tool(
+            CallToolRequestParams::new("click")
+                .with_arguments(args(json!({ "pageId": page_id, "uid": send }))),
+        ),
+    )
+    .await
+    .expect("an unanswered Pause ends")
+    .expect("click");
+    assert_eq!(held.is_error, Some(true), "{}", text_of(&held));
+    assert!(
+        text_of(&held).contains("Nobody answered the Pause"),
+        "the step was held at a Pause:\n{}",
+        text_of(&held)
+    );
+    let after = call(&agent, "take_snapshot", json!({ "pageId": page_id })).await;
+    assert!(after.contains("Not sent"), "the step never ran:\n{after}");
+
+    // The History, kept in the profile, has the Agent's steps and the Pause.
+    let history = history_of(&profile);
+    let has = |kind: &str, field: &str, value: &str| {
+        history
+            .iter()
+            .any(|e| e["agent"] == TEST_AGENT && e["kind"] == kind && e[field] == value)
+    };
+    assert!(
+        has("action", "tool", "take_snapshot"),
+        "the History has the Agent's snapshot:\n{history:#?}"
+    );
+    assert!(
+        history
+            .iter()
+            .any(|e| e["agent"] == TEST_AGENT && e["tool"] == "click" && e["outcome"] == "blocked"),
+        "the History has the blocked click:\n{history:#?}"
+    );
+    assert!(
+        has("pause", "answer", "timed out"),
+        "the History has the unanswered Pause:\n{history:#?}"
+    );
+
     // The installed Helper logs beside the profile.
     let mut logged = String::new();
     for _ in 0..150 {
@@ -175,6 +227,26 @@ fn cohelm(
         .stdin(Stdio::null())
         .kill_on_drop(true);
     command
+}
+
+/// The uid of the first element whose snapshot line holds `text`.
+fn uid_of(snapshot: &str, text: &str) -> String {
+    snapshot
+        .lines()
+        .find(|l| l.contains(text))
+        .and_then(|l| l.trim_start().strip_prefix("uid="))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_else(|| panic!("{text} in {snapshot}"))
+        .to_owned()
+}
+
+/// The entries of the History the installed Helper keeps in the profile.
+fn history_of(profile: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(profile.join("Cohelm History.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 fn log_of(home: &std::path::Path) -> String {
