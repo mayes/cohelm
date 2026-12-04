@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>History · Cohelm</title>
+    <link rel="stylesheet" href="cohelm.css">
+    <style>
+      body { max-width: 760px; margin: 0 auto; }
+      .entry { display: grid; grid-template-columns: 7.5em 1fr auto; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+      .entry:first-child { border-top: 0; }
+      .entry time { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .entry .what { overflow-wrap: anywhere; }
+      .entry .where { grid-column: 2; color: var(--muted); font-size: 12px; }
+      .entry .result { font-size: 12px; color: var(--muted); }
+      .entry .result.blocked, .entry .result.failed { color: var(--danger); }
+    </style>
+  </head>
+  <body>
+    <h1>History</h1>
+    <p id="status" class="muted">Connecting to Cohelm…</p>
+    <p class="muted">What Agents did in Cohelm and how you answered each Pause. It stays on this computer.</p>
+    <div class="actions">
+      <button id="clear" class="danger" disabled>Clear history</button>
+      <button id="confirm" class="danger" hidden>Clear all of it</button>
+      <button id="cancel" hidden>Keep it</button>
+    </div>
+    <h2>Newest first</h2>
+    <p id="empty" class="muted" hidden>Nothing yet.</p>
+    <div id="entries"></div>
+    <script type="module" src="history.js"></script>
+  </body>
+</html>

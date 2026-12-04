@@ -1,0 +1,7 @@
+# The build scripts and the files they read run under bash on Windows too,
+# so they keep LF line endings whatever Git's settings there.
+*.sh text eol=lf
+*.env text eol=lf
+*.gn text eol=lf
+*.patch text eol=lf
+browser/patches/series text eol=lf

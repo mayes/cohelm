@@ -1,0 +1,6 @@
+{
+  "name": "sample",
+  "version": "0.1.0",
+  "command": ["node", "plugin.mjs"],
+  "sites": ["example.com"]
+}
