@@ -2,7 +2,7 @@
 //! its notes and download, and nothing is downloaded. Needs a Chromium
 //! build, as attach.rs does.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{Json, Router, routing::get};
 use cohelm_helper::{UpdateCheck, start};
@@ -12,6 +12,12 @@ mod common;
 use common::{helper_config, start_site, test_chrome};
 
 const RELEASES: &str = "https://github.com/mayes/cohelm/releases";
+
+// A slow Windows runner can take well over 15 seconds to open a Cohelm page
+// while a second browser starts beside it, so these tests run one at a time
+// and give the page 45 seconds.
+static ONE_BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const WAIT: Duration = Duration::from_secs(45);
 
 async fn start_feed(tag: &'static str) -> String {
     let app = Router::new().route(
@@ -37,6 +43,7 @@ async fn a_newer_release_shows_in_the_agents_list() {
     let Some(chrome) = test_chrome() else {
         return;
     };
+    let _one = ONE_BROWSER.lock().await;
     let site = start_site().await;
     let profile = tempfile::tempdir().unwrap();
     let mut config = helper_config(chrome, profile.path(), &format!("{site}/sign-in"));
@@ -51,8 +58,10 @@ async fn a_newer_release_shows_in_the_agents_list() {
     let probe = helper.probe();
     probe.open_cohelm_page("agents.html").await.unwrap();
     let mut shown = Value::Null;
-    for _ in 0..150 {
-        shown = probe
+    let mut last = String::new();
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let read = probe
             .run_in_cohelm_page(
                 "agents.html",
                 "document.getElementById('update').hidden ? null : {
@@ -62,10 +71,9 @@ async fn a_newer_release_shows_in_the_agents_list() {
                     download: document.getElementById('update-download').href,
                 }",
             )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(Value::Null);
+            .await;
+        last = format!("{read:?}");
+        shown = read.ok().flatten().unwrap_or(Value::Null);
         if !shown.is_null() {
             break;
         }
@@ -80,7 +88,8 @@ async fn a_newer_release_shows_in_the_agents_list() {
             "notes": page,
             // No download for this computer in the feed: the release page.
             "download": page,
-        })
+        }),
+        "last read: {last}"
     );
     assert_eq!(helper.update().unwrap().version, "99.0.0");
     helper.stop().await;
@@ -91,6 +100,7 @@ async fn no_notice_when_this_cohelm_is_current() {
     let Some(chrome) = test_chrome() else {
         return;
     };
+    let _one = ONE_BROWSER.lock().await;
     let site = start_site().await;
     let profile = tempfile::tempdir().unwrap();
     let mut config = helper_config(chrome, profile.path(), &format!("{site}/sign-in"));
@@ -106,19 +116,20 @@ async fn no_notice_when_this_cohelm_is_current() {
     probe.open_cohelm_page("agents.html").await.unwrap();
     // Wait for the page to show the lists, then give the check time to run.
     let mut ready = false;
-    for _ in 0..150 {
-        ready = probe
+    let mut last = String::new();
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let read = probe
             .run_in_cohelm_page("agents.html", "!document.getElementById('lists').hidden")
-            .await
-            .ok()
-            .flatten()
-            == Some(json!(true));
+            .await;
+        last = format!("{read:?}");
+        ready = read.ok().flatten() == Some(json!(true));
         if ready {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(ready, "the Agents list shows");
+    assert!(ready, "the Agents list never showed; last read: {last}");
     tokio::time::sleep(Duration::from_secs(2)).await;
     let hidden = probe
         .run_in_cohelm_page("agents.html", "document.getElementById('update').hidden")
