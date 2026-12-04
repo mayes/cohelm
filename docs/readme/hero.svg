@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1640 480" width="1640" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">cohelm</title>
+  <desc id="desc">The word cohelm beside a line drawing of a ship's helm, over the tagline: one browser, shared by you and your AI agents.</desc>
+  <rect width="1640" height="480" fill="#111113"/>
+  <rect x="120" y="96" width="96" height="4" fill="#f59e0b"/>
+  <text x="120" y="250" fill="#f4f4f5" font-family="Georgia, 'Times New Roman', serif" font-size="132">cohelm</text>
+  <text x="122" y="318" fill="#a1a1aa" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="34">One browser, shared by you and your AI agents</text>
+  <text x="122" y="366" fill="#71717a" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="26">Same sessions · Same logins · Any MCP client</text>
+  <g fill="none" stroke-linecap="round" transform="translate(1360 240)">
+    <circle r="112" stroke="#f59e0b" stroke-width="6"/>
+    <circle r="92" stroke="#3f3f46" stroke-width="3"/>
+    <circle r="26" stroke="#f59e0b" stroke-width="5"/>
+    <g stroke="#3f3f46" stroke-width="4">
+      <line x1="0" y1="-26" x2="0" y2="-150"/>
+      <line x1="0" y1="26" x2="0" y2="150"/>
+      <line x1="-26" y1="0" x2="-150" y2="0"/>
+      <line x1="26" y1="0" x2="150" y2="0"/>
+      <line x1="18.4" y1="-18.4" x2="106" y2="-106"/>
+      <line x1="-18.4" y1="18.4" x2="-106" y2="106"/>
+      <line x1="-18.4" y1="-18.4" x2="-106" y2="-106"/>
+      <line x1="18.4" y1="18.4" x2="106" y2="106"/>
+    </g>
+    <g fill="#f59e0b" stroke="none">
+      <circle cx="0" cy="-158" r="9"/>
+      <circle cx="0" cy="158" r="9"/>
+      <circle cx="-158" cy="0" r="9"/>
+      <circle cx="158" cy="0" r="9"/>
+    </g>
+  </g>
+</svg>
