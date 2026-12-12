@@ -174,7 +174,7 @@ async fn in_page(
 ) -> serde_json::Value {
     let probe = helper.probe();
     let mut last = None;
-    for _ in 0..150 {
+    for _ in 0..common::PAGE_TRIES {
         last = probe.run_in_cohelm_page(page, ready).await.ok().flatten();
         if last.as_ref().is_some_and(|v| v == &json!(true)) {
             return probe

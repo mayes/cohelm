@@ -63,7 +63,7 @@ async fn until(what: &str, check: impl AsyncFn() -> bool) {
 /// live.
 async fn in_agents_page(probe: &BrowserProbe, script: &str) -> Value {
     let script = format!("(async () => {{ {script} }})()");
-    for _ in 0..100 {
+    for _ in 0..common::PAGE_TRIES {
         if let Some(value) = probe
             .run_in_cohelm_page("agents.html", &script)
             .await

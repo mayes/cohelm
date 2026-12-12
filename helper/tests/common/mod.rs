@@ -32,6 +32,10 @@ pub type Agent = rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>;
 /// The name the tests' Agent gives itself.
 pub const TEST_AGENT: &str = "cohelm-test-agent";
 
+/// How many 100 ms tries a test gives one of Cohelm's own pages, about 45
+/// seconds. A hosted runner can take over 10 seconds to open one.
+pub const PAGE_TRIES: usize = 450;
+
 /// Allow the next Pause, as the person would.
 pub async fn allow_next_pause(helper: &cohelm_helper::RunningHelper) {
     let mut changed = helper.pauses().watch();

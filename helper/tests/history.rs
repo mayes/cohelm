@@ -16,7 +16,7 @@ use common::{TEST_AGENT, args, call, connect_as, helper_config, start_site, test
 async fn shown_in_history_page(helper: &RunningHelper, what: &str, script: &str) -> Value {
     let probe = helper.probe();
     let script = format!("(async () => {{ {script} }})()");
-    for _ in 0..100 {
+    for _ in 0..common::PAGE_TRIES {
         let shown = probe
             .run_in_cohelm_page("history.html", &script)
             .await
