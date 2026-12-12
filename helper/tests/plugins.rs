@@ -39,7 +39,7 @@ fn sample_plugin(into: &Path) -> std::path::PathBuf {
 async fn in_plugins_page(probe: &BrowserProbe, what: &str, script: &str) -> Value {
     let script =
         format!("(async () => {{ const $ = (id) => document.getElementById(id); {script} }})()");
-    for _ in 0..200 {
+    for _ in 0..common::PAGE_TRIES {
         let shown = probe
             .run_in_cohelm_page("plugins.html", &script)
             .await

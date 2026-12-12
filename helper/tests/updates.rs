@@ -2,6 +2,8 @@
 //! its notes and download, and nothing is downloaded. Needs a Chromium
 //! build, as attach.rs does.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::{Json, Router, routing::get};
@@ -19,23 +21,30 @@ const RELEASES: &str = "https://github.com/mayes/cohelm/releases";
 static ONE_BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WAIT: Duration = Duration::from_secs(45);
 
-async fn start_feed(tag: &'static str) -> String {
+/// Serve a one-release feed and count how often the Helper asks for it.
+async fn start_feed(tag: &'static str) -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
     let app = Router::new().route(
         "/releases",
-        get(move || async move {
-            Json(json!([{
-                "tag_name": tag,
-                "draft": false,
-                "prerelease": false,
-                "html_url": format!("{RELEASES}/tag/{tag}"),
-                "assets": [],
-            }]))
+        get(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Json(json!([{
+                    "tag_name": tag,
+                    "draft": false,
+                    "prerelease": false,
+                    "html_url": format!("{RELEASES}/tag/{tag}"),
+                    "assets": [],
+                }]))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}/releases")
+    (format!("http://{addr}/releases"), asked)
 }
 
 #[tokio::test]
@@ -48,7 +57,7 @@ async fn a_newer_release_shows_in_the_agents_list() {
     let profile = tempfile::tempdir().unwrap();
     let mut config = helper_config(chrome, profile.path(), &format!("{site}/sign-in"));
     config.updates = Some(UpdateCheck {
-        feed: start_feed("v99.0.0").await,
+        feed: start_feed("v99.0.0").await.0,
         first: Duration::ZERO,
         every: Duration::from_secs(3600),
         retry: Duration::from_millis(200),
@@ -105,8 +114,9 @@ async fn no_notice_when_this_cohelm_is_current() {
     let profile = tempfile::tempdir().unwrap();
     let mut config = helper_config(chrome, profile.path(), &format!("{site}/sign-in"));
     let current: &'static str = concat!("v", env!("CARGO_PKG_VERSION"));
+    let (feed, asked) = start_feed(current).await;
     config.updates = Some(UpdateCheck {
-        feed: start_feed(current).await,
+        feed,
         first: Duration::ZERO,
         every: Duration::from_secs(3600),
         retry: Duration::from_millis(200),
@@ -114,7 +124,7 @@ async fn no_notice_when_this_cohelm_is_current() {
     let helper = start(config).await.expect("Helper starts");
     let probe = helper.probe();
     probe.open_cohelm_page("agents.html").await.unwrap();
-    // Wait for the page to show the lists, then give the check time to run.
+    // Wait for the page to show the lists and for the check to read the feed.
     let mut ready = false;
     let mut last = String::new();
     let deadline = Instant::now() + WAIT;
@@ -130,7 +140,16 @@ async fn no_notice_when_this_cohelm_is_current() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(ready, "the Agents list never showed; last read: {last}");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deadline = Instant::now() + WAIT;
+    while asked.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        asked.load(Ordering::SeqCst) > 0,
+        "the update check never read the feed"
+    );
+    // The feed has answered: give the Helper and the page a moment to act on it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let hidden = probe
         .run_in_cohelm_page("agents.html", "document.getElementById('update').hidden")
         .await

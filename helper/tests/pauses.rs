@@ -291,7 +291,7 @@ async fn the_person_answers_a_pause_in_cohelms_prompt() {
 
     let probe = helper.probe();
     let mut shown = Value::Null;
-    for _ in 0..150 {
+    for _ in 0..common::PAGE_TRIES {
         shown = probe
             .run_in_cohelm_page(
                 "pause.html",

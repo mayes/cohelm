@@ -83,7 +83,7 @@ async fn in_agents_page(probe: &BrowserProbe, page: &str, script: &str) -> Value
            .find((t) => t.type === 'page' && t.id === page)?.tabId; \
          {script} }})()"
     );
-    for _ in 0..100 {
+    for _ in 0..common::PAGE_TRIES {
         if let Some(value) = probe
             .run_in_cohelm_page("agents.html", &script)
             .await

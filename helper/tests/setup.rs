@@ -35,7 +35,7 @@ async fn until(what: &str, check: impl AsyncFn() -> bool) {
 async fn in_wizard(probe: &BrowserProbe, what: &str, script: &str) -> Value {
     let script =
         format!("(async () => {{ const $ = (id) => document.getElementById(id); {script} }})()");
-    for _ in 0..100 {
+    for _ in 0..common::PAGE_TRIES {
         let shown = probe
             .run_in_cohelm_page("setup.html", &script)
             .await
@@ -234,7 +234,7 @@ async fn the_wizard_opens_once_and_gets_the_person_ready() {
     assert!(probe.page_target("setup.html").await.unwrap().is_none());
     probe.open_cohelm_page("agents.html").await.unwrap();
     let mut clicked = false;
-    for _ in 0..100 {
+    for _ in 0..common::PAGE_TRIES {
         clicked = probe
             .run_in_cohelm_page(
                 "agents.html",
