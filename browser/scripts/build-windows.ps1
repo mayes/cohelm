@@ -6,7 +6,8 @@
 #   build-windows.ps1 -Work <new-work-dir>
 #
 # Takes hours and about 100 GB of disk. The machine needs what the
-# ungoogled-chromium-windows README lists (Visual Studio with its Windows SDK,
+# ungoogled-chromium-windows README lists (Visual Studio with the Windows SDK
+# pinned in ungoogled-chromium.env and its Debugging Tools,
 # Python 3 with its pinned modules, 7-Zip, and Git with its bash), with the
 # 260-character path limit lifted. Keep the work folder's path short.
 param(
@@ -16,6 +17,24 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 if (Test-Path $Work) { throw "$Work already exists; give a new folder" }
+# Chromium builds against the one Windows SDK pinned in
+# ungoogled-chromium.env. Check it's fully installed, with its Debugging
+# Tools, before hours of checkout: an SDK that's only partly there passes
+# Visual Studio's own setup and fails much later.
+$pins = @{}
+foreach ($line in Get-Content (Join-Path $PSScriptRoot '..\ungoogled-chromium.env')) {
+    if ($line -match '^([A-Z_]+)=(.+)$') { $pins[$Matches[1]] = $Matches[2].Trim() }
+}
+$sdk = $pins['WINDOWS_SDK_VERSION']
+if (-not $sdk) { throw "ungoogled-chromium.env doesn't pin WINDOWS_SDK_VERSION" }
+$kits = if ($env:WINDOWSSDKDIR) { $env:WINDOWSSDKDIR } else { Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+$parts = "Include\$sdk\um\windows.h", "Include\$sdk\ucrt\stdio.h", "Lib\$sdk\um\x64\kernel32.lib",
+    "Lib\$sdk\ucrt\x64\ucrt.lib", 'Debuggers\x64\dbghelp.dll'
+foreach ($part in $parts) {
+    if (-not (Test-Path (Join-Path $kits $part))) {
+        throw "the Windows SDK $sdk isn't fully installed: $(Join-Path $kits $part) is missing. Install the Windows SDK $sdk with its Debugging Tools."
+    }
+}
 # Git's own bash runs the shared scripts, not WSL's, given paths with
 # forward slashes. It's in the bin folder of Git's install, a folder or two
 # above git.exe (cmd\git.exe or mingw64\bin\git.exe).

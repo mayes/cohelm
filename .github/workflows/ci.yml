@@ -133,7 +133,7 @@ jobs:
         run: shellcheck -x browser/scripts/*.sh browser/tests/*.sh browser/packaging/*.sh
       - shell: bash
         run: browser/tests/apply-cohelm.test.sh
-      - name: The pinned platform tags exist
+      - name: The pinned platform tags and Windows SDK are right
         if: runner.os == 'Linux'
         run: |
           # shellcheck disable=SC1091
@@ -143,3 +143,10 @@ jobs:
             git ls-remote --exit-code --tags "https://github.com/ungoogled-software/ungoogled-chromium-$1.git" "refs/tags/$2" >/dev/null \
               || { echo "::error::ungoogled-chromium-$1 has no tag $2"; exit 1; }
           done
+          # The pinned Windows SDK is the one that Chromium release builds against.
+          chromium=${UC_WINDOWS_VERSION%-*}
+          wanted=$(curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/chromium/chromium/$chromium/build/vs_toolchain.py" \
+            | sed -n "s/^SDK_VERSION = '\(.*\)'$/\1/p")
+          [ -n "$wanted" ] || { echo "::error::couldn't read SDK_VERSION for Chromium $chromium"; exit 1; }
+          [ "$wanted" = "$WINDOWS_SDK_VERSION" ] \
+            || { echo "::error::Chromium $chromium builds against Windows SDK $wanted, but ungoogled-chromium.env pins $WINDOWS_SDK_VERSION"; exit 1; }

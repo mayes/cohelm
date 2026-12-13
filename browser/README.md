@@ -28,7 +28,7 @@ browser/scripts/build-macos.sh build/uc-macos
 browser\scripts\build-windows.ps1 -Work C:\uc
 ```
 
-Each checks out the platform repo at its pinned tag (`checkout-platform.sh`, which refuses a tag that doesn't carry the pinned ungoogled-chromium release), adds Cohelm's layer (`apply-cohelm.sh`), runs the platform repo's own build, and prints where the browser is. The machine needs what the platform repo's README lists: for [Mac](https://github.com/ungoogled-software/ungoogled-chromium-macos) Xcode and a few Homebrew tools, for [Windows](https://github.com/ungoogled-software/ungoogled-chromium-windows) Visual Studio, Python, 7-Zip and Git. Give each a new folder and about 100 GB of disk.
+Each checks out the platform repo at its pinned tag (`checkout-platform.sh`, which refuses a tag that doesn't carry the pinned ungoogled-chromium release), adds Cohelm's layer (`apply-cohelm.sh`), runs the platform repo's own build, and prints where the browser is. The machine needs what the platform repo's README lists: for [Mac](https://github.com/ungoogled-software/ungoogled-chromium-macos) Xcode and a few Homebrew tools, for [Windows](https://github.com/ungoogled-software/ungoogled-chromium-windows) Visual Studio, Python, 7-Zip and Git, plus the Windows SDK pinned in `ungoogled-chromium.env` with its Debugging Tools. Give each a new folder and about 100 GB of disk.
 
 ## Packaging
 
@@ -71,7 +71,7 @@ Each is a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-o
 ungoogled-chromium usually follows a Chromium security release within days. Cohelm aims to follow within a week.
 
 1. Find the new release and the matching tags in [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos/tags) and [ungoogled-chromium-windows](https://github.com/ungoogled-software/ungoogled-chromium-windows/tags). If one platform has no tag yet, move the other one first.
-2. Update the platform's version and tag in `ungoogled-chromium.env` together, in one commit.
+2. Update the platform's version and tag in `ungoogled-chromium.env` together, in one commit. For Windows, also set `WINDOWS_SDK_VERSION` to the `SDK_VERSION` in that Chromium release's `build/vs_toolchain.py`, and install that SDK, with its Debugging Tools, on the Windows build machine. CI checks the pin matches.
 3. For each patch in `patches/series`, check it still applies to the new source: unpack the source with the platform repo, apply upstream's patches, then `patch -p1 --dry-run` each Cohelm patch in order. Refresh any that fail, and drop any the new release made unneeded.
 4. Check each flag in `flags.gn` still exists: `gn args out/Default --list --short` lists them. A flag that no longer exists is removed, and the reason goes in the commit.
 5. Build both platforms on the build machines, run the release smoke test, and go through the privacy checklist below.
