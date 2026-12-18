@@ -52,16 +52,23 @@ async fn steps_and_pause_answers_are_kept_and_the_person_can_clear_them() {
     // The person's tab may still be loading when the Helper is ready, and
     // a list then shows it without its address. Wait through the Helper's
     // own pipe, which the history doesn't keep.
-    let mut loaded = false;
+    // The tab's target can carry the address while its document is still
+    // the blank one it starts with, so ask the document itself.
+    let mut last = Ok(None);
     for _ in 0..common::PAGE_TRIES {
-        let ready = helper.probe().run_in_page("/compose", "true").await;
-        if ready.ok().flatten().is_some() {
-            loaded = true;
+        last = helper
+            .probe()
+            .run_in_page("/compose", "location.pathname === '/compose'")
+            .await;
+        if matches!(last, Ok(Some(Value::Bool(true)))) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(loaded, "the compose tab loaded");
+    assert!(
+        matches!(last, Ok(Some(Value::Bool(true)))),
+        "the compose tab never loaded: {last:?}"
+    );
 
     // The Agent looks at the page, then tries to send, and the person
     // blocks it.
