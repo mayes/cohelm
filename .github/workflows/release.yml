@@ -4,7 +4,8 @@ name: Release (draft)
 # drafts a GitHub Release, builds Cohelm on the project's own build machines
 # (ADR 0003), runs the smoke test on each build and adds the downloads to the
 # draft. It never tags or publishes: a draft has no tag until a person
-# publishes it. See browser/README.md, "Releasing".
+# publishes it. A later run for the same version adds its downloads to that
+# draft, built from the draft's commit. See browser/README.md, "Releasing".
 
 on:
   workflow_dispatch:
@@ -41,6 +42,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      # The commit to build: this run's, or the one the draft was built from.
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,21 +64,45 @@ jobs:
           [ "$helper" = "$VERSION" ] || fail "helper/Cargo.toml says $helper, not $VERSION"
           extension=$(jq -r .version extension/manifest.json)
           [ "$extension" = "${VERSION%%-*}" ] || fail "extension/manifest.json says $extension, not ${VERSION%%-*}"
-      - name: Check there's no release of it yet
+      - name: Find the draft, or check there's no release yet
+        id: release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS: ${{ inputs.macos }}
+          WINDOWS: ${{ inputs.windows }}
         run: |
           fail() { echo "::error::$*"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
             fail "the tag v$VERSION already exists"
           fi
           # Drafts have no tag yet, so look through the list, drafts included.
-          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' \
-              | grep -qxF "v$VERSION"; then
-            fail "a release or draft for v$VERSION already exists; delete the draft to start again"
+          # The version was checked above, so it's safe inside the filter.
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"v$VERSION\") | [.id, .draft, .target_commitish] | @tsv")
+          if [ -z "$found" ]; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ] || fail "there's more than one release for v$VERSION"
+          IFS=$'\t' read -r id draft target <<< "$found"
+          [ "$draft" = true ] || fail "v$VERSION is already published"
+          # A later run adds its downloads to the draft, built from the same
+          # commit as the downloads already on it.
+          [[ "$target" =~ ^[0-9a-f]{40}$ ]] || fail "the v$VERSION draft doesn't name the commit it was built from"
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" --jq '.[].name')
+          if [ "$MACOS" = true ] && grep -q "^Cohelm-$VERSION-macos-" <<< "$assets"; then
+            fail "the v$VERSION draft already has a Mac download; untick Mac, or delete that download from the draft"
+          fi
+          if [ "$WINDOWS" = true ] && grep -q "^Cohelm-$VERSION-windows-" <<< "$assets"; then
+            fail "the v$VERSION draft already has a Windows download; untick Windows, or delete that download from the draft"
+          fi
+          echo "::notice::adding to the v$VERSION draft, built from $target"
+          echo "new=false" >> "$GITHUB_OUTPUT"
+          echo "sha=$target" >> "$GITHUB_OUTPUT"
       - name: Fill in the release notes
+        if: steps.release.outputs.new == 'true'
         shell: bash
         run: |
           # shellcheck disable=SC1091
@@ -93,6 +121,7 @@ jobs:
             exit 1
           fi
       - name: Draft the release
+        if: steps.release.outputs.new == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,6 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.draft.outputs.sha }}
           persist-credentials: false
       - name: Check the machine has what the release needs
         shell: bash
@@ -172,6 +202,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.draft.outputs.sha }}
           persist-credentials: false
       - name: Check the machine has what the release needs
         shell: pwsh
