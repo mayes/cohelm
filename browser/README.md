@@ -61,7 +61,7 @@ Each is a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-o
 ### Steps
 
 1. Set the version in `helper/Cargo.toml` (and `Cargo.lock`) and `extension/manifest.json`, and merge that to `main`.
-2. Start **Release (draft)** from the Actions tab on `main`, with that version. Untick a platform to build only the other.
+2. Start **Release (draft)** from the Actions tab on `main`, with that version. Untick a platform to build only the other. To add the other platform later, start it again with the same version: it adds to the draft and builds the commit the draft was made from. It stops if the draft already has that platform's download. To build a newer commit, for example after fixing a failed build, delete the draft first.
 3. Each build takes hours, then runs the smoke test: attaching to a tab, the site seeing plain Chrome, a Pause on a risky step, the History, and the built-in extension on every start. A build that fails its smoke test adds nothing to the draft.
 4. Go through the privacy checklist below on each build, and the checks by hand: opening it past Gatekeeper and SmartScreen, a Pause's notification, and the setup wizard's imports.
 5. Read the draft's notes, from [`docs/release-notes.md`](../docs/release-notes.md), and update them. Publish the draft, which tags the commit it was built from.
