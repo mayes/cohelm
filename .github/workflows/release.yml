@@ -60,10 +60,6 @@ jobs:
           [ "$MACOS" = true ] || [ "$WINDOWS" = true ] || fail "tick Mac, Windows or both"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
             || fail "$VERSION isn't a version like 0.1.0"
-          helper=$(sed -n 's/^version = "\(.*\)"$/\1/p' helper/Cargo.toml | head -n 1)
-          [ "$helper" = "$VERSION" ] || fail "helper/Cargo.toml says $helper, not $VERSION"
-          extension=$(jq -r .version extension/manifest.json)
-          [ "$extension" = "${VERSION%%-*}" ] || fail "extension/manifest.json says $extension, not ${VERSION%%-*}"
       - name: Find the draft, or check there's no release yet
         id: release
         shell: bash
@@ -92,15 +88,28 @@ jobs:
           # commit as the downloads already on it.
           [[ "$target" =~ ^[0-9a-f]{40}$ ]] || fail "the v$VERSION draft doesn't name the commit it was built from"
           assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" --jq '.[].name')
-          if [ "$MACOS" = true ] && grep -q "^Cohelm-$VERSION-macos-" <<< "$assets"; then
+          prefix="^Cohelm-${VERSION//./\\.}"
+          if [ "$MACOS" = true ] && grep -q "$prefix-macos-" <<< "$assets"; then
             fail "the v$VERSION draft already has a Mac download; untick Mac, or delete that download from the draft"
           fi
-          if [ "$WINDOWS" = true ] && grep -q "^Cohelm-$VERSION-windows-" <<< "$assets"; then
+          if [ "$WINDOWS" = true ] && grep -q "$prefix-windows-" <<< "$assets"; then
             fail "the v$VERSION draft already has a Windows download; untick Windows, or delete that download from the draft"
           fi
-          echo "::notice::adding to the v$VERSION draft, built from $target"
+          echo "::notice::adding to the v$VERSION draft, built from $target. To build a newer commit, delete the draft first."
           echo "new=false" >> "$GITHUB_OUTPUT"
           echo "sha=$target" >> "$GITHUB_OUTPUT"
+      - name: Check the version in the commit to build
+        shell: bash
+        env:
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # A later run builds the draft's commit, which may not be this one.
+          if [ "$SHA" != "$GITHUB_SHA" ]; then git fetch -q --depth 1 origin "$SHA"; fi
+          helper=$(git show "$SHA:helper/Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+          [ "$helper" = "$VERSION" ] || fail "helper/Cargo.toml says $helper, not $VERSION"
+          extension=$(git show "$SHA:extension/manifest.json" | jq -r .version)
+          [ "$extension" = "${VERSION%%-*}" ] || fail "extension/manifest.json says $extension, not ${VERSION%%-*}"
       - name: Fill in the release notes
         if: steps.release.outputs.new == 'true'
         shell: bash
