@@ -49,6 +49,20 @@ async fn steps_and_pause_answers_are_kept_and_the_person_can_clear_them() {
     helper.agents().answer(TEST_AGENT, true);
     let agent = connect_as(TEST_AGENT, &helper.mcp_url).await.unwrap();
 
+    // The person's tab may still be loading when the Helper is ready, and
+    // a list then shows it without its address. Wait through the Helper's
+    // own pipe, which the history doesn't keep.
+    let mut loaded = false;
+    for _ in 0..common::PAGE_TRIES {
+        let ready = helper.probe().run_in_page("/compose", "true").await;
+        if ready.ok().flatten().is_some() {
+            loaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(loaded, "the compose tab loaded");
+
     // The Agent looks at the page, then tries to send, and the person
     // blocks it.
     let pages = call(&agent, "list_pages", json!({})).await;
